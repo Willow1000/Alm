@@ -31,6 +31,7 @@ import {
   ChatTurn,
   allowanceWaitMs,
   onFailover,
+  onUsage,
   lastGeminiModel,
   streamChat,
   testConnection,
@@ -130,6 +131,9 @@ function log(message: string) {
   }
 }
 onFailover((provider, why) => log(`${provider} failed (${why.slice(0, 300)}), trying the other provider`))
+onUsage((model, prompt, cached) =>
+  log(`${model}: ${prompt} prompt tokens${cached ? `, ${cached} from cache` : ""}`)
+)
 
 let overlay: BrowserWindow | null = null
 let dashboard: BrowserWindow | null = null
@@ -678,6 +682,9 @@ interface ChatRequest {
   insightId?: string
 }
 
+// Earlier exchanges sent with a request; the live transcript carries the rest.
+const CHAT_HISTORY_MESSAGES = 16
+
 const chatModel = (cfg: Config) => (cfg.smartMode ? cfg.smartModel : cfg.chatModel)
 
 /**
@@ -716,7 +723,8 @@ async function sendChat(req: ChatRequest, external = false): Promise<string> {
   const earlier = image ? earlierScreens(frame) : []
   if (image) keepScreen(image, frame)
   const turns: ChatTurn[] = [
-    ...chat.map((m) => ({ role: m.role, text: m.text })),
+    // The whole history made every request of a long session slower to start.
+    ...chat.slice(-CHAT_HISTORY_MESSAGES).map((m) => ({ role: m.role, text: m.text })),
     {
       role: "user",
       text: userTurn(request + (earlier.length ? EARLIER_NOTE : ""), live?.session.transcript || []),
@@ -738,7 +746,8 @@ async function sendChat(req: ChatRequest, external = false): Promise<string> {
         mirror.publish({ type: "msg", id: req.id, text, done: false })
       },
       abort.signal,
-      chatModel(cfg)
+      chatModel(cfg),
+      true
     )
   } catch (err: any) {
     if (abort.signal.aborted) {
@@ -1320,7 +1329,7 @@ async function answerScreen(w: Watch) {
       cfg,
       system(cfg),
       [
-        ...chat.map((m) => ({ role: m.role, text: m.text })),
+        ...chat.slice(-CHAT_HISTORY_MESSAGES).map((m) => ({ role: m.role, text: m.text })),
         {
           role: "user",
           text: userTurn(
@@ -1339,7 +1348,8 @@ async function answerScreen(w: Watch) {
         if (isAnswer()) send("chat:auto", { id, text, done: false, source: "screen" })
       },
       abort.signal,
-      chatModel(cfg)
+      chatModel(cfg),
+      true
     )
     w.failures = 0
     if (saysEnded(raw)) {
@@ -1630,6 +1640,11 @@ function setAudio(on: boolean) {
           }
           if (source === "them") {
             markThem(speaking)
+            if (speaking) keepConnectionWarm()
+            else {
+              themSpeechEndedAt = Date.now()
+              prefetchScreen()
+            }
             // A check held back while they were talking: run it once their
             // last words have had time to be transcribed, in case that
             // transcription comes back empty and never triggers it.
@@ -1862,17 +1877,59 @@ const VIGIL_HISTORY_MESSAGES = 6
 // every utterance costs a capture, an upload and the model's time to read it.
 let lastSeenScreen: Frame | null = null
 
-async function screenIfChanged(): Promise<string | undefined> {
+interface ScreenGrab {
+  image?: string
+  frame: Frame | null
+}
+
+/** The screen, if it has changed since the model last saw it. */
+async function grabIfChanged(): Promise<ScreenGrab> {
   const frame = await sampleScreen().catch((): null => null)
   // Judged the way the watcher does, so a video tile does not count as a change.
   const same =
     frame &&
     lastSeenScreen &&
     (watch ? !watch.detector.differs(lastSeenScreen, frame) : changedFraction(lastSeenScreen, frame) < 0.001)
-  if (same) return undefined
-  const image = await captureScreen()
-  if (image) lastSeenScreen = frame
-  return image
+  if (same) return { frame }
+  return { image: await captureScreen(), frame }
+}
+
+async function screenIfChanged(): Promise<string | undefined> {
+  const grab = await grabIfChanged()
+  if (grab.image) lastSeenScreen = grab.frame
+  return grab.image
+}
+
+// The screen taken the moment the other side stopped talking, while their words
+// are still being transcribed, so the response to them does not wait for it.
+const PREFETCH_FRESH_MS = 4000
+let prefetched: { at: number; grab: Promise<ScreenGrab> } | null = null
+let themSpeechEndedAt = 0
+
+function prefetchScreen() {
+  const l = live
+  if (!l || !vigilant() || !getConfig().includeScreen || l.vigilBusy || chatAbort) return
+  prefetched = { at: Date.now(), grab: grabIfChanged().catch((): ScreenGrab => ({ frame: null })) }
+}
+
+/** The prefetched screen if it is recent, otherwise a fresh look. */
+async function screenForResponse(): Promise<string | undefined> {
+  const p = prefetched
+  prefetched = null
+  if (!p || Date.now() - p.at > PREFETCH_FRESH_MS) return screenIfChanged()
+  const grab = await p.grab
+  if (grab.image) lastSeenScreen = grab.frame
+  return grab.image
+}
+
+// Chromium keeps the provider's connection for a while, but not for ever; when
+// the other side starts talking, make sure it is open before their question ends.
+const WARM_EVERY_MS = 45000
+let warmedAt = 0
+function keepConnectionWarm() {
+  if (Date.now() - warmedAt < WARM_EVERY_MS) return
+  warmedAt = Date.now()
+  warmUp(getConfig())
 }
 
 /** True while a session runs in a mode that asks for constant attention. */
@@ -1933,7 +1990,8 @@ async function respondToCall() {
   const isAnswer = () => text.trim().length >= 5 && !/^\s*(NONE|ENDED)\b/i.test(text)
   let raw = ""
   try {
-    const image = cfg.includeScreen ? await screenIfChanged() : undefined
+    const image = cfg.includeScreen ? await screenForResponse() : undefined
+    const sent = Date.now()
     const request =
       vigilPrompt(answered) +
       (cfg.includeScreen && !image
@@ -1958,7 +2016,8 @@ async function respondToCall() {
         if (isAnswer()) send("chat:auto", { id, text, done: false, source: "call" })
       },
       AbortSignal.timeout(60000),
-      chatModel(cfg)
+      chatModel(cfg),
+      true
     )
     if (saysEnded(raw)) {
       log(`vigilant: call checked in ${Date.now() - began}ms -> the interview is over`)
@@ -1969,8 +2028,10 @@ async function respondToCall() {
     text = fresh(raw, false)
     if (shown && !isAnswer()) send("chat:clear", [id])
     log(
-      `vigilant: call checked, first words at ${firstToken}ms, done at ${Date.now() - began}ms${
-        image ? " (with screen)" : ""
+      `vigilant: call checked, screen ${sent - began}ms, first words at ${firstToken}ms, done at ${
+        Date.now() - began
+      }ms${image ? " (with screen)" : ""}, ${
+        themSpeechEndedAt ? `${began + firstToken - themSpeechEndedAt}ms after they stopped speaking` : ""
       } -> ${isAnswer() ? "answered" : /^\s*NONE\b/i.test(raw) ? "nothing to answer" : "only repeats, dropped"}`
     )
     l.vigilRetries = 0
@@ -2041,7 +2102,9 @@ async function detectInsights() {
       INSIGHTS_SYSTEM,
       [{ role: "user", text: insightsPrompt(l.session.transcript.slice(-INSIGHT_CONTEXT_LINES)) }],
       () => {},
-      AbortSignal.timeout(45000)
+      AbortSignal.timeout(45000),
+      undefined,
+      true
     )
     if (live !== l) return
     l.insights = parseInsights(raw)

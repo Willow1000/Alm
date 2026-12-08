@@ -110,8 +110,11 @@ npm start
 
 `setup:whisper` installs [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 into `~/.config/Cluely/whisper-venv` and downloads the `base` model (about 145 MB).
-With it, speech is transcribed on your computer: private, free, no quota, and about
-two seconds per sentence on a laptop CPU. Without it, transcription uses Gemini.
+With it, speech is transcribed on your computer: private, free, no quota, and fast:
+about 0.3 s for a short sentence and 0.5 s for a 15 s one with `base` on a laptop CPU
+(`small` is more accurate and takes about 0.7 to 1.3 s). Whisper normally pads every
+utterance to 30 seconds of audio; Cluely encodes only as much as was said, which is
+three to five times quicker. Without it, transcription uses Gemini.
 Switch between the two, or pick another Whisper model, under Settings → Transcription.
 
 Click the logo on the nav bar to open the dashboard, go to **Settings**, and paste a

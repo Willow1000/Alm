@@ -1,4 +1,12 @@
+import { net } from "electron"
 import { Config } from "./config"
+
+// Requests go through Chromium's network stack rather than Node's fetch. Node
+// drops an idle connection after 4 s, so nearly every answer paid for a new
+// TCP and TLS handshake (measured: ~550 ms a request after a pause, against
+// ~210 ms on a kept HTTP/2 connection).
+const fetch = (input: string, init?: RequestInit): Promise<Response> =>
+  net.fetch(input, init as Parameters<typeof net.fetch>[1]) as unknown as Promise<Response>
 
 export interface ChatTurn {
   role: "user" | "assistant"
@@ -64,6 +72,12 @@ function bench(model: string) {
   benched.set(model, Date.now() + Math.min(MAX_BENCH_MS, BENCH_MS * 4 ** (n - 1)))
 }
 
+let usageReport: ((model: string, prompt: number, cached: number) => void) | null = null
+/** Lets the app record how large each prompt was and how much of it was served from cache. */
+export function onUsage(report: (model: string, prompt: number, cached: number) => void): void {
+  usageReport = report
+}
+
 /** The Gemini model that served the most recent request, for diagnostics. */
 export let lastGeminiModel = ""
 // When only the patient pass got through, the whole service is slow: skip the
@@ -77,9 +91,15 @@ interface Attempt {
   cancel: AbortController
 }
 
+// A model that has not started answering by now is probably overloaded (it
+// can take 30 s or more when Gemini is busy): the next model is asked as well,
+// and whichever answers first is used. Healthy first words take 0.5-2 s.
+const HEDGE_MS = 2500
+
 /**
- * POSTs to the first model that starts answering in time. Busy or silent
- * models are skipped; if every one fails, the list is tried once more.
+ * POSTs to the first model that starts answering in time. A slow model gets a
+ * second model raced against it; busy or silent models are skipped; if every
+ * one fails, the list is tried once more.
  */
 async function geminiPost(
   cfg: Config,
@@ -93,58 +113,95 @@ async function geminiPost(
   const all = [...new Set([model, ...FALLBACK_MODELS])].filter((m) => !skip.includes(m))
   const rested = all.filter((m) => (benched.get(m) || 0) < Date.now())
   const models = rested.length ? rested : all
+  const payload = JSON.stringify(body)
   let problem: Error = new Error("Gemini: no model available.")
   // A quota error explains the failure better than a later timeout does.
   let quota: Error | null = null
+
+  type Outcome = { m: string; cancel: AbortController; res?: Response; err?: any; timedOut: boolean }
+  const launch = (m: string, patience: number): { cancel: AbortController; done: Promise<Outcome> } => {
+    const cancel = new AbortController()
+    const onAbort = () => cancel.abort()
+    signal?.addEventListener("abort", onAbort, { once: true })
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      cancel.abort()
+    }, patience)
+    const done = fetch(`${geminiBase()}/v1beta/models/${m}:${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": cfg.geminiApiKey },
+      body: payload,
+      signal: cancel.signal
+    }).then(
+      (res): Outcome => ({ m, cancel, res, timedOut }),
+      (err): Outcome => ({ m, cancel, err, timedOut })
+    ).finally(() => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
+    })
+    return { cancel, done }
+  }
+
   // `quick`: another provider is standing by, so one impatient pass is enough.
   const rounds = quick ? 1 : FIRST_BYTE_MS.length
   for (let round = !quick && slowUntil > Date.now() ? 1 : 0; round < rounds; round++) {
-    for (const m of models) {
-      // A dropped connection is retried once on the same model straight away;
-      // a model that is busy or silent is left for the next one.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        signal?.throwIfAborted()
-        const cancel = new AbortController()
-        const onAbort = () => cancel.abort()
-        signal?.addEventListener("abort", onAbort, { once: true })
-        let timedOut = false
-        const timer = setTimeout(() => {
-          timedOut = true
-          cancel.abort()
-        }, FIRST_BYTE_MS[round])
-        try {
-          const res = await fetch(`${geminiBase()}/v1beta/models/${m}:${method}`, {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-goog-api-key": cfg.geminiApiKey },
-            body: JSON.stringify(body),
-            signal: cancel.signal
-          })
-          if (res.ok) {
-            if (round) slowUntil = Date.now() + 2 * BENCH_MS
-            strikes.delete(m)
-            lastGeminiModel = m
-            return { res, model: m, cancel }
-          }
-          problem = await failure(res, "Gemini")
-          if (!BUSY.has(res.status)) throw problem
-          if (res.status === 429) quota = problem
-          break
-        } catch (err: any) {
-          if (signal?.aborted || err === problem) throw err
-          if (timedOut) {
-            problem = new Error(
-              `Gemini: ${m} gave no answer within ${FIRST_BYTE_MS[round] / 1000} seconds.`
-            )
-            break
-          }
-          const cause = err?.cause?.code || err?.cause?.message || err?.message || "network error"
-          problem = new Error(`Gemini: couldn't reach ${m} (${cause}). Check your connection.`)
-        } finally {
-          clearTimeout(timer)
-          signal?.removeEventListener("abort", onAbort)
-        }
+    const queue = [...models]
+    const running = new Map<string, { cancel: AbortController; done: Promise<Outcome> }>()
+    // A dropped connection is retried once on the same model straight away.
+    const retried = new Set<string>()
+    const next = () => {
+      const m = queue.shift()
+      if (m) running.set(m, launch(m, FIRST_BYTE_MS[round]))
+    }
+    next()
+    while (running.size) {
+      signal?.throwIfAborted()
+      let hedge: NodeJS.Timeout | undefined
+      const hedged = new Promise<"hedge">((resolve) => {
+        // Never more than two at once.
+        if (queue.length && running.size < 2) hedge = setTimeout(() => resolve("hedge"), HEDGE_MS)
+      })
+      const first = await Promise.race([hedged, ...[...running.values()].map((r) => r.done)])
+      clearTimeout(hedge)
+      if (first === "hedge") {
+        next()
+        continue
       }
-      bench(m)
+      const { m, res, err, timedOut } = first
+      running.delete(m)
+      if (res?.ok) {
+        for (const other of running.values()) other.cancel.abort()
+        if (round) slowUntil = Date.now() + 2 * BENCH_MS
+        strikes.delete(m)
+        lastGeminiModel = m
+        return { res, model: m, cancel: first.cancel }
+      }
+      if (res) {
+        problem = await failure(res, "Gemini")
+        if (!BUSY.has(res.status)) {
+          for (const other of running.values()) other.cancel.abort()
+          throw problem
+        }
+        if (res.status === 429) quota = problem
+        bench(m)
+      } else if (signal?.aborted) {
+        for (const other of running.values()) other.cancel.abort()
+        throw err
+      } else if (timedOut) {
+        problem = new Error(`Gemini: ${m} gave no answer within ${FIRST_BYTE_MS[round] / 1000} seconds.`)
+        bench(m)
+      } else if (!retried.has(m)) {
+        retried.add(m)
+        const cause = err?.cause?.code || err?.cause?.message || err?.message || "network error"
+        problem = new Error(`Gemini: couldn't reach ${m} (${cause}). Check your connection.`)
+        running.set(m, launch(m, FIRST_BYTE_MS[round]))
+        continue
+      } else {
+        bench(m)
+      }
+      // That one is out: its place goes to the next model straight away.
+      next()
     }
   }
   throw quota || problem
@@ -213,6 +270,7 @@ async function streamGemini(
     )
     tried.push(used)
     let full = ""
+    let usage: { promptTokenCount?: number; cachedContentTokenCount?: number } | null = null
     let stall = setTimeout(() => cancel.abort(), STALL_MS)
     try {
       await eachLine(res, (line) => {
@@ -220,7 +278,9 @@ async function streamGemini(
         stall = setTimeout(() => cancel.abort(), STALL_MS)
         if (!line.startsWith("data:")) return
         try {
-          const delta = partsText(JSON.parse(line.slice(5)))
+          const chunk = JSON.parse(line.slice(5))
+          if (chunk?.usageMetadata) usage = chunk.usageMetadata
+          const delta = partsText(chunk)
           if (delta) {
             full += delta
             onDelta(delta)
@@ -235,7 +295,10 @@ async function streamGemini(
     } finally {
       clearTimeout(stall)
     }
-    if (full) return full
+    if (full) {
+      if (usage) usageReport?.(used, usage.promptTokenCount || 0, usage.cachedContentTokenCount || 0)
+      return full
+    }
     bench(used)
     if (tried.length > FALLBACK_MODELS.length) {
       throw new Error("Gemini returned an empty reply. Try again.")
@@ -403,6 +466,9 @@ const SPENT_MS = 10 * 60000
 // A per-minute limit clears in seconds; with nobody to stand in, waiting this
 // long beats failing.
 const QUOTA_WAIT_MS = 20000
+// How long a live request waits for a provider's first words before another
+// provider is asked instead.
+const LIVE_FIRST_WORDS_MS = 6000
 type Cloud = "gemini" | Compatible
 const spentUntil: Record<Cloud, number> = { gemini: 0, groq: 0, openrouter: 0 }
 const NAMES: Record<Cloud, string> = { gemini: "Gemini", groq: "Groq", openrouter: "OpenRouter" }
@@ -450,7 +516,8 @@ export async function streamChat(
   turns: ChatTurn[],
   onDelta: (delta: string) => void,
   signal?: AbortSignal,
-  model?: string
+  model?: string,
+  live = false
 ): Promise<string> {
   if (cfg.provider === "ollama") return streamOllama(cfg, system, turns, onDelta, signal)
   // Once words have reached the user, a different provider cannot take over.
@@ -459,11 +526,27 @@ export async function streamChat(
     emitted = true
     onDelta(delta)
   }
-  const run = (p: Cloud, standIn = false) => {
+  const run = (p: Cloud, standIn = false, limitMs = 0) => {
     lastProvider = p
-    return p === "gemini"
-      ? streamGemini(cfg, system, turns, out, signal, model, standIn)
-      : streamCompatible(p, cfg, system, turns, out, signal)
+    let sig = signal
+    let timer: NodeJS.Timeout | undefined
+    if (limitMs) {
+      const limit = new AbortController()
+      timer = setTimeout(() => {
+        if (!emitted) limit.abort(new Error(`${NAMES[p]} gave no answer within ${limitMs / 1000} s.`))
+      }, limitMs)
+      sig = signal ? AbortSignal.any([signal, limit.signal]) : limit.signal
+    }
+    return (
+      p === "gemini"
+        ? streamGemini(cfg, system, turns, out, sig, model, standIn)
+        : streamCompatible(p, cfg, system, turns, out, sig)
+    )
+      .catch((err) => {
+        // Say why, rather than the bare "aborted" the cut-off request reports.
+        throw sig?.aborted && !signal?.aborted && sig.reason instanceof Error ? sig.reason : err
+      })
+      .finally(() => clearTimeout(timer))
   }
   // Only Gemini reads documents such as PDFs.
   const usable = (p: Cloud) => !!keyOf(cfg, p) && (p === "gemini" || !turns.some((t) => t.attachment))
@@ -475,13 +558,24 @@ export async function streamChat(
     if (spentUntil[p] > Date.now()) continue
     // The chosen provider gets its full patience; only a stand-in is cut short.
     const standIn = p !== cfg.provider && order.some((o) => o !== p && spentUntil[o] <= Date.now())
+    // Someone is waiting for a live answer: when a provider is overloaded and
+    // another could answer, waiting out its full patience (up to ~40 s) is
+    // worse than a different model's answer now.
+    const later = order.slice(order.indexOf(p) + 1).some((o) => spentUntil[o] <= Date.now())
+    const limitMs = live && later ? LIVE_FIRST_WORDS_MS : 0
     try {
-      return await run(p, standIn)
+      return await run(p, standIn, limitMs)
     } catch (err) {
       if (signal?.aborted || emitted) throw err
       // The chosen provider only needs a moment (a per-minute limit): wait for
       // it rather than hand the request to the other one.
-      if (p === cfg.provider && err instanceof QuotaError && err.retryMs && err.retryMs <= QUOTA_WAIT_MS) {
+      if (
+        p === cfg.provider &&
+        !limitMs &&
+        err instanceof QuotaError &&
+        err.retryMs &&
+        err.retryMs <= QUOTA_WAIT_MS
+      ) {
         await new Promise((done) => setTimeout(done, err.retryMs! + 200))
         signal?.throwIfAborted()
         try {
