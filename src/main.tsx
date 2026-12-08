@@ -1,10 +1,12 @@
 import React from "react"
 import ReactDOM from "react-dom/client"
-import App from "./App"
+import Dashboard from "./Dashboard"
+import Overlay from "./Overlay"
 import "./index.css"
 
+const isDashboard = window.location.hash.startsWith("#/dashboard")
+document.body.classList.add(isDashboard ? "dashboard" : "overlay")
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
+  <React.StrictMode>{isDashboard ? <Dashboard /> : <Overlay />}</React.StrictMode>
 )

@@ -1,0 +1,592 @@
+import { Config } from "./config"
+
+export interface ChatTurn {
+  role: "user" | "assistant"
+  text: string
+  imageJpegBase64?: string
+  /** Earlier screens, oldest first, sent ahead of the current one. */
+  earlierImages?: string[]
+  /** Any other document the model can read directly, such as a PDF. */
+  attachment?: { mimeType: string; data: string }
+}
+
+const geminiBase = () =>
+  (process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/$/, "")
+
+/** The provider turned the request away for having used up its allowance. */
+class QuotaError extends Error {
+  /** How soon the provider said to come back, when it said. */
+  retryMs?: number
+}
+
+async function failure(res: Response, provider: string): Promise<Error> {
+  let detail = `${res.status} ${res.statusText}`
+  try {
+    const body = await res.json()
+    detail = body?.error?.message || body?.error || detail
+  } catch {
+    // keep the status line
+  }
+  if (res.status !== 429) return new Error(`${provider}: ${detail}`)
+  const quota = new QuotaError(`${provider}: ${detail}`)
+  const wait = Number(res.headers.get("retry-after"))
+  // Gemini gives the wait in its message instead ("Please retry in 10h48m39.6s").
+  const told = String(detail).match(/retry in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?/i)
+  if (wait > 0) quota.retryMs = wait * 1000
+  else if (told?.[0].match(/\d/)) {
+    quota.retryMs = (Number(told[1] || 0) * 3600 + Number(told[2] || 0) * 60 + Number(told[3] || 0)) * 1000
+  }
+  return quota
+}
+
+// Tried in order when a model is overloaded, rate limited or not responding.
+// A slightly weaker answer now beats a perfect one after the moment has passed.
+// Each model has its own free daily quota, so a spare also adds allowance.
+const FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"]
+const BUSY = new Set([429, 500, 503])
+// First pass is impatient so a stuck model costs little; if every model is
+// slow, the second pass waits properly rather than giving up.
+const FIRST_BYTE_MS = [8000, 30000]
+const STALL_MS = 20000
+const BENCH_MS = 60000
+
+// Models that just failed are skipped for a while, so one struggling model
+// does not add a delay to every request.
+const benched = new Map<string, number>()
+// A model that keeps failing is rested for longer each time (1, 4, 16 min...),
+// so a stalled model is not retried, and waited on, every minute.
+const strikes = new Map<string, number>()
+const MAX_BENCH_MS = 30 * 60000
+
+function bench(model: string) {
+  const n = (strikes.get(model) || 0) + 1
+  strikes.set(model, n)
+  benched.set(model, Date.now() + Math.min(MAX_BENCH_MS, BENCH_MS * 4 ** (n - 1)))
+}
+
+/** The Gemini model that served the most recent request, for diagnostics. */
+export let lastGeminiModel = ""
+// When only the patient pass got through, the whole service is slow: skip the
+// impatient pass for a while instead of paying for it on every request.
+let slowUntil = 0
+
+interface Attempt {
+  res: Response
+  model: string
+  /** Cancels this attempt only, leaving the caller's own signal alone. */
+  cancel: AbortController
+}
+
+/**
+ * POSTs to the first model that starts answering in time. Busy or silent
+ * models are skipped; if every one fails, the list is tried once more.
+ */
+async function geminiPost(
+  cfg: Config,
+  model: string,
+  method: string,
+  body: unknown,
+  signal?: AbortSignal,
+  skip: string[] = [],
+  quick = false
+): Promise<Attempt> {
+  const all = [...new Set([model, ...FALLBACK_MODELS])].filter((m) => !skip.includes(m))
+  const rested = all.filter((m) => (benched.get(m) || 0) < Date.now())
+  const models = rested.length ? rested : all
+  let problem: Error = new Error("Gemini: no model available.")
+  // A quota error explains the failure better than a later timeout does.
+  let quota: Error | null = null
+  // `quick`: another provider is standing by, so one impatient pass is enough.
+  const rounds = quick ? 1 : FIRST_BYTE_MS.length
+  for (let round = !quick && slowUntil > Date.now() ? 1 : 0; round < rounds; round++) {
+    for (const m of models) {
+      // A dropped connection is retried once on the same model straight away;
+      // a model that is busy or silent is left for the next one.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        signal?.throwIfAborted()
+        const cancel = new AbortController()
+        const onAbort = () => cancel.abort()
+        signal?.addEventListener("abort", onAbort, { once: true })
+        let timedOut = false
+        const timer = setTimeout(() => {
+          timedOut = true
+          cancel.abort()
+        }, FIRST_BYTE_MS[round])
+        try {
+          const res = await fetch(`${geminiBase()}/v1beta/models/${m}:${method}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-goog-api-key": cfg.geminiApiKey },
+            body: JSON.stringify(body),
+            signal: cancel.signal
+          })
+          if (res.ok) {
+            if (round) slowUntil = Date.now() + 2 * BENCH_MS
+            strikes.delete(m)
+            lastGeminiModel = m
+            return { res, model: m, cancel }
+          }
+          problem = await failure(res, "Gemini")
+          if (!BUSY.has(res.status)) throw problem
+          if (res.status === 429) quota = problem
+          break
+        } catch (err: any) {
+          if (signal?.aborted || err === problem) throw err
+          if (timedOut) {
+            problem = new Error(
+              `Gemini: ${m} gave no answer within ${FIRST_BYTE_MS[round] / 1000} seconds.`
+            )
+            break
+          }
+          const cause = err?.cause?.code || err?.cause?.message || err?.message || "network error"
+          problem = new Error(`Gemini: couldn't reach ${m} (${cause}). Check your connection.`)
+        } finally {
+          clearTimeout(timer)
+          signal?.removeEventListener("abort", onAbort)
+        }
+      }
+      bench(m)
+    }
+  }
+  throw quota || problem
+}
+
+// Reads a streamed body line by line; both providers frame their chunks as lines.
+async function eachLine(res: Response, onLine: (line: string) => void) {
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let buf = ""
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += decoder.decode(value, { stream: true })
+    let nl: number
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      onLine(buf.slice(0, nl).trimEnd())
+      buf = buf.slice(nl + 1)
+    }
+  }
+  if (buf.trim()) onLine(buf.trim())
+}
+
+function geminiBody(system: string, turns: ChatTurn[]) {
+  return {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: turns.map((t) => ({
+      role: t.role === "assistant" ? "model" : "user",
+      parts: [
+        ...[...(t.earlierImages || []), ...(t.imageJpegBase64 ? [t.imageJpegBase64] : [])].map((data) => ({
+          inlineData: { mimeType: "image/jpeg", data }
+        })),
+        ...(t.attachment ? [{ inlineData: t.attachment }] : []),
+        { text: t.text }
+      ]
+    }))
+  }
+}
+
+const partsText = (chunk: any): string =>
+  (chunk?.candidates?.[0]?.content?.parts || [])
+    .filter((p: any) => !p.thought)
+    .map((p: any) => p.text || "")
+    .join("")
+
+async function streamGemini(
+  cfg: Config,
+  system: string,
+  turns: ChatTurn[],
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal,
+  model?: string,
+  quick = false
+): Promise<string> {
+  if (!cfg.geminiApiKey) throw new Error("No Gemini API key set. Add one in Settings.")
+  const tried: string[] = []
+  for (;;) {
+    const { res, model: used, cancel } = await geminiPost(
+      cfg,
+      model || cfg.chatModel,
+      "streamGenerateContent?alt=sse",
+      geminiBody(system, turns),
+      signal,
+      tried,
+      quick
+    )
+    tried.push(used)
+    let full = ""
+    let stall = setTimeout(() => cancel.abort(), STALL_MS)
+    try {
+      await eachLine(res, (line) => {
+        clearTimeout(stall)
+        stall = setTimeout(() => cancel.abort(), STALL_MS)
+        if (!line.startsWith("data:")) return
+        try {
+          const delta = partsText(JSON.parse(line.slice(5)))
+          if (delta) {
+            full += delta
+            onDelta(delta)
+          }
+        } catch {
+          // ignore keep-alives and partial frames
+        }
+      })
+    } catch (err) {
+      if (signal?.aborted) throw err
+      // The stream died or stalled; keep what arrived, or move to the next model.
+    } finally {
+      clearTimeout(stall)
+    }
+    if (full) return full
+    bench(used)
+    if (tried.length > FALLBACK_MODELS.length) {
+      throw new Error("Gemini returned an empty reply. Try again.")
+    }
+  }
+}
+
+async function streamOllama(
+  cfg: Config,
+  system: string,
+  turns: ChatTurn[],
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  let res: Response
+  try {
+    res = await fetch(`${cfg.ollamaUrl.replace(/\/$/, "")}/api/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: cfg.ollamaModel,
+        stream: true,
+        messages: [
+          { role: "system", content: system },
+          ...turns.map((t) => ({
+            role: t.role,
+            content: t.text,
+            ...(t.imageJpegBase64 ? { images: [...(t.earlierImages || []), t.imageJpegBase64] } : {})
+          }))
+        ]
+      }),
+      signal
+    })
+  } catch (e: any) {
+    if (e?.name === "AbortError") throw e
+    throw new Error(`Can't reach Ollama at ${cfg.ollamaUrl}. Is it running?`)
+  }
+  if (!res.ok) throw await failure(res, "Ollama")
+  let full = ""
+  await eachLine(res, (line) => {
+    if (!line) return
+    try {
+      const delta = JSON.parse(line)?.message?.content || ""
+      if (delta) {
+        full += delta
+        onDelta(delta)
+      }
+    } catch {
+      // ignore malformed lines
+    }
+  })
+  return full
+}
+
+const groqBase = () => (process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1").replace(/\/$/, "")
+// The free tier allows 1000 answer tokens a minute and turns away a request
+// that could go over on its own.
+const GROQ_ANSWER_TOKENS = 800
+
+/** Providers that take OpenAI-style requests. */
+type Compatible = "groq" | "openrouter"
+
+const COMPATIBLE: Record<
+  Compatible,
+  { name: string; base: () => string; key: (c: Config) => string; model: (c: Config) => string; extra: object; earlier: boolean }
+> = {
+  groq: {
+    name: "Groq",
+    base: groqBase,
+    key: (c) => c.groqApiKey,
+    model: (c) => c.groqModel,
+    extra: { max_completion_tokens: GROQ_ANSWER_TOKENS },
+    // Earlier screens are left out: with them a request outgrew the free
+    // tier's whole per-minute allowance and was refused outright.
+    earlier: false
+  },
+  openrouter: {
+    name: "OpenRouter",
+    base: () => (process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(/\/$/, ""),
+    key: (c) => c.openrouterApiKey,
+    model: (c) => c.openrouterModel,
+    extra: {},
+    earlier: true
+  }
+}
+
+async function streamCompatible(
+  which: Compatible,
+  cfg: Config,
+  system: string,
+  turns: ChatTurn[],
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  const { name, base, key, model, extra, earlier } = COMPATIBLE[which]
+  if (!key(cfg)) throw new Error(`No ${name} API key set. Add one in Settings.`)
+  if (turns.some((t) => t.attachment)) throw new Error(`${name} can't read this kind of file.`)
+  const body = JSON.stringify({
+    model: model(cfg),
+    stream: true,
+    ...extra,
+    messages: [
+      { role: "system", content: system },
+      ...turns.map((t) => ({
+        role: t.role,
+        content: t.imageJpegBase64
+          ? [
+              { type: "text", text: t.text },
+              ...[...(earlier ? t.earlierImages || [] : []), t.imageJpegBase64].map((data) => ({
+                type: "image_url",
+                image_url: { url: `data:image/jpeg;base64,${data}` }
+              }))
+            ]
+          : t.text
+      }))
+    ]
+  })
+  const cancel = new AbortController()
+  const onAbort = () => cancel.abort()
+  signal?.addEventListener("abort", onAbort, { once: true })
+  // Impatient until the first words arrive, as with Gemini.
+  let stall = setTimeout(() => cancel.abort(), FIRST_BYTE_MS[0])
+  let full = ""
+  try {
+    signal?.throwIfAborted()
+    const res = await fetch(`${base()}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key(cfg)}`, "x-title": "Cluely" },
+      body,
+      signal: cancel.signal
+    })
+    if (!res.ok) throw await failure(res, name)
+    await eachLine(res, (line) => {
+      clearTimeout(stall)
+      stall = setTimeout(() => cancel.abort(), STALL_MS)
+      if (!line.startsWith("data:")) return
+      try {
+        const delta = JSON.parse(line.slice(5))?.choices?.[0]?.delta?.content || ""
+        if (delta) {
+          full += delta
+          onDelta(delta)
+        }
+      } catch {
+        // ignore the closing [DONE] and partial frames
+      }
+    })
+    if (!full) throw new Error(`${name} returned an empty reply. Try again.`)
+    return full
+  } catch (err: any) {
+    if (signal?.aborted || (err instanceof Error && err.message.startsWith(name))) throw err
+    // The stream stalled; keep what arrived.
+    if (full) return full
+    if (cancel.signal.aborted) throw new Error(`${name}: the answer stalled.`)
+    const cause = err?.cause?.code || err?.cause?.message || err?.message || "network error"
+    throw new Error(`${name}: couldn't reach it (${cause}). Check your connection.`)
+  } finally {
+    clearTimeout(stall)
+    signal?.removeEventListener("abort", onAbort)
+  }
+}
+
+// How long a cloud provider that ran out of allowance is passed over, unless
+// it said when to come back.
+const SPENT_MS = 10 * 60000
+// A per-minute limit clears in seconds; with nobody to stand in, waiting this
+// long beats failing.
+const QUOTA_WAIT_MS = 20000
+type Cloud = "gemini" | Compatible
+const spentUntil: Record<Cloud, number> = { gemini: 0, groq: 0, openrouter: 0 }
+const NAMES: Record<Cloud, string> = { gemini: "Gemini", groq: "Groq", openrouter: "OpenRouter" }
+const keyOf = (cfg: Config, p: Cloud) => (p === "gemini" ? cfg.geminiApiKey : COMPATIBLE[p].key(cfg))
+
+/** Records that a provider ran out of allowance, and says so once per spell. */
+function markSpent(p: Cloud, err: QuotaError) {
+  const fresh = spentUntil[p] <= Date.now()
+  spentUntil[p] = Date.now() + (err.retryMs || SPENT_MS)
+  if (fresh) {
+    failedOver?.(p, `out of allowance for ${Math.ceil((spentUntil[p] - Date.now()) / 1000)}s: ${err.message}`)
+  }
+}
+
+/** The provider that served the most recent request, for diagnostics. */
+export let lastProvider = ""
+
+let failedOver: ((provider: string, why: string) => void) | null = null
+/** Lets the app record when one provider failed and the other was tried. */
+export function onFailover(report: (provider: string, why: string) => void): void {
+  failedOver = report
+}
+
+/**
+ * How long until a provider has allowance again; zero when one has it now.
+ * Lets work that can wait hold off instead of spending a request on a refusal.
+ */
+export function allowanceWaitMs(cfg: Config): number {
+  if (cfg.provider === "ollama") return 0
+  const waits = [
+    ...(["gemini", "groq", "openrouter"] as Cloud[]).filter((p) => keyOf(cfg, p)).map((p) => spentUntil[p])
+  ].map((until) => Math.max(0, until - Date.now()))
+  return waits.length ? Math.min(...waits) : 0
+}
+
+/**
+ * `model` picks a Gemini model other than the everyday one (Smart Mode).
+ * With keys for more than one of Gemini, Groq and OpenRouter, the others stand
+ * in, in that order, when the chosen one fails or has used up its allowance, so a long session does not go silent. The stand-in
+ * gets the same instructions and conversation, so nothing of the context is lost.
+ */
+export async function streamChat(
+  cfg: Config,
+  system: string,
+  turns: ChatTurn[],
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal,
+  model?: string
+): Promise<string> {
+  if (cfg.provider === "ollama") return streamOllama(cfg, system, turns, onDelta, signal)
+  // Once words have reached the user, a different provider cannot take over.
+  let emitted = false
+  const out = (delta: string) => {
+    emitted = true
+    onDelta(delta)
+  }
+  const run = (p: Cloud, standIn = false) => {
+    lastProvider = p
+    return p === "gemini"
+      ? streamGemini(cfg, system, turns, out, signal, model, standIn)
+      : streamCompatible(p, cfg, system, turns, out, signal)
+  }
+  // Only Gemini reads documents such as PDFs.
+  const usable = (p: Cloud) => !!keyOf(cfg, p) && (p === "gemini" || !turns.some((t) => t.attachment))
+  // The chosen one first, then the others as stand-ins.
+  const order = [...new Set<Cloud>([cfg.provider as Cloud, "gemini", "groq", "openrouter"])].filter(usable)
+  if (!order.length) return run(cfg.provider)
+  let problem: unknown
+  for (const p of order) {
+    if (spentUntil[p] > Date.now()) continue
+    // The chosen provider gets its full patience; only a stand-in is cut short.
+    const standIn = p !== cfg.provider && order.some((o) => o !== p && spentUntil[o] <= Date.now())
+    try {
+      return await run(p, standIn)
+    } catch (err) {
+      if (signal?.aborted || emitted) throw err
+      // The chosen provider only needs a moment (a per-minute limit): wait for
+      // it rather than hand the request to the other one.
+      if (p === cfg.provider && err instanceof QuotaError && err.retryMs && err.retryMs <= QUOTA_WAIT_MS) {
+        await new Promise((done) => setTimeout(done, err.retryMs! + 200))
+        signal?.throwIfAborted()
+        try {
+          return await run(p, standIn)
+        } catch (again) {
+          if (signal?.aborted || emitted) throw again
+          err = again
+        }
+      }
+      if (err instanceof QuotaError) markSpent(p, err)
+      else if (order.length > 1) failedOver?.(p, err instanceof Error ? err.message : String(err))
+      problem ??= err
+    }
+  }
+  // They failed for some other reason than allowance: waiting will not help.
+  if (!order.some((p) => spentUntil[p] > Date.now())) throw problem
+  // Everyone is out of allowance: wait for whoever is back soonest, if that is soon.
+  const soonest = order.reduce((a, b) => (spentUntil[b] < spentUntil[a] ? b : a))
+  const wait = spentUntil[soonest] - Date.now()
+  if (wait > QUOTA_WAIT_MS) {
+    // Say plainly that every provider is out, and until when.
+    const until = (p: Cloud) =>
+      new Date(spentUntil[p]).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    throw new Error(
+      order
+        .map((p) => `${NAMES[p]} is at its usage limit until ${until(p)}`)
+        .join("; ") + ". Nothing can be answered until one of them is back."
+    )
+  }
+  if (wait > 0) await new Promise((done) => setTimeout(done, wait + 200))
+  signal?.throwIfAborted()
+  try {
+    return await run(soonest)
+  } catch (err) {
+    if (err instanceof QuotaError) markSpent(soonest, err)
+    throw err
+  }
+}
+
+/**
+ * Opens the connection to the provider before it is needed, so the first answer of a
+ * session does not also pay for the TLS handshake.
+ */
+export function warmUp(cfg: Config): void {
+  if (cfg.provider === "groq" && cfg.groqApiKey) {
+    fetch(`${groqBase()}/models`, {
+      headers: { authorization: `Bearer ${cfg.groqApiKey}` },
+      signal: AbortSignal.timeout(8000)
+    })
+      .then((res) => res.arrayBuffer())
+      .catch(() => {})
+  }
+  if (cfg.provider === "ollama" || !cfg.geminiApiKey) return
+  fetch(`${geminiBase()}/v1beta/models?pageSize=1`, {
+    headers: { "x-goog-api-key": cfg.geminiApiKey },
+    signal: AbortSignal.timeout(8000)
+  })
+    .then((res) => res.arrayBuffer())
+    .catch(() => {})
+}
+
+const SILENCE = "<silence>"
+
+export async function transcribe(
+  cfg: Config,
+  wav: Buffer,
+  signal?: AbortSignal
+): Promise<string> {
+  if (!cfg.geminiApiKey) throw new Error("Live transcription needs a Gemini API key.")
+  const language = cfg.audioLanguage ? ` The speech is in ${cfg.audioLanguage}.` : ""
+  const res = await geminiPost(
+    cfg,
+    cfg.transcribeModel,
+    "generateContent",
+    {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { inlineData: { mimeType: "audio/wav", data: wav.toString("base64") } },
+            {
+              text:
+                `Transcribe the speech in this audio verbatim.${language} ` +
+                `Output only the spoken words, with punctuation and no commentary, ` +
+                `speaker labels or timestamps. If there is no intelligible speech, ` +
+                `output exactly ${SILENCE}.`
+            }
+          ]
+        }
+      ],
+      generationConfig: { temperature: 0 }
+    },
+    signal
+  )
+  const text = partsText(await res.res.json()).trim()
+  return text.includes(SILENCE) ? "" : text
+}
+
+export async function testConnection(cfg: Config): Promise<void> {
+  const reply = await streamChat(
+    cfg,
+    "Reply with the single word: ok",
+    [{ role: "user", text: "ping" }],
+    () => {},
+    AbortSignal.timeout(20000)
+  )
+  if (!reply.trim()) throw new Error("The model returned an empty reply.")
+}
