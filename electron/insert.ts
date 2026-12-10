@@ -34,17 +34,16 @@ function pressPaste(): Promise<void> {
  * adding their own indentation and brackets.
  */
 export async function insertText(text: string): Promise<void> {
-  const image = clipboard.readImage()
-  const before = { text: clipboard.readText(), html: clipboard.readHTML(), rtf: clipboard.readRTF() }
-  clipboard.writeText(text)
+  // Every format on the clipboard (text, HTML, images…), written back afterwards.
+  const before = await clipboard.read().catch((): Electron.ClipboardItem[] => [])
+  await clipboard.writeText(text)
   try {
     await pressPaste()
     await new Promise((r) => setTimeout(r, PASTE_SETTLE_MS))
   } finally {
     // Leave it alone if something else was copied in the meantime.
-    if (clipboard.readText() === text) {
-      if (!image.isEmpty()) clipboard.write({ ...before, image })
-      else if (before.text || before.html) clipboard.write(before)
+    if ((await clipboard.readText().catch(() => "")) === text) {
+      if (before.length) await clipboard.write(before).catch(() => clipboard.clear())
       else clipboard.clear()
     }
   }
