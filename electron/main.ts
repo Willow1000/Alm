@@ -260,6 +260,8 @@ function showOverlay(focus = false) {
   ownMoveAt = Date.now()
   if (focus) {
     overlay.show()
+    // Windows only hands focus to a window it already lets to the front.
+    if (process.platform === "win32") overlay.moveTop()
     overlay.focus()
   } else if (!overlay.isVisible()) {
     overlay.showInactive()
@@ -632,7 +634,7 @@ async function captureScreen(): Promise<string | undefined> {
   // Without content protection the overlay would cover part of the capture,
   // so step out of the way for the frame.
   return withOverlayAside(
-    () => process.platform === "linux",
+    () => process.platform === "linux" || overlayInCapture(),
     async () => {
       try {
         const sources = await desktopCapturer.getSources({
