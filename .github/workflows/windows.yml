@@ -1,0 +1,41 @@
+name: Windows installer
+
+# Builds Cluely-Setup.exe on Windows and publishes it as the "windows" release,
+# so it can be downloaded and installed without any commands.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run dist:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cluely-Setup
+          path: release/*.exe
+      - name: Publish the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          exe=$(ls release/*.exe | head -1)
+          cp "$exe" release/Cluely-Setup.exe
+          notes="Windows installer built from ${GITHUB_SHA::7}. Download Cluely-Setup.exe and run it."
+          if gh release view windows >/dev/null 2>&1; then
+            gh release upload windows release/Cluely-Setup.exe --clobber
+            gh release edit windows --notes "$notes"
+          else
+            gh release create windows release/Cluely-Setup.exe --title "Cluely for Windows" --notes "$notes" --latest
+          fi

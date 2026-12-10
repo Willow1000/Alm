@@ -21,6 +21,7 @@ import {
 } from "lucide-react"
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
+  canListen,
   clock,
   Config,
   errorText,
@@ -116,16 +117,18 @@ export default function Dashboard() {
       <aside className="flex w-[270px] shrink-0 flex-col border-r border-white/10 bg-white/[0.02]">
         <div className="px-5 pb-3 pt-5 text-[15px] font-semibold tracking-tight">Cluely</div>
         <div className="px-3 pb-3">
-          <button
-            onClick={start}
-            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 text-[13.5px] font-medium hover:bg-blue-500"
-          >
-            {active ? "End session" : "Start Cluely"}
-          </button>
+          {canListen && (
+            <button
+              onClick={start}
+              className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 text-[13.5px] font-medium hover:bg-blue-500"
+            >
+              {active ? "End session" : "Start Cluely"}
+            </button>
+          )}
           {error && <div className="mt-2 text-[12px] leading-4 text-red-300">{error}</div>}
           <button
             onClick={() => setRoute("/dashboard/prepare")}
-            className={`mt-2 flex h-9 w-full items-center justify-center gap-2 rounded-lg border text-[13.5px] ${
+            className={`${canListen ? "mt-2 " : ""}flex h-9 w-full items-center justify-center gap-2 rounded-lg border text-[13.5px] ${
               page === "prepare" ? "border-white/40 bg-white/10" : "border-white/15 hover:bg-white/5"
             }`}
           >
@@ -955,14 +958,17 @@ function Settings() {
             }}
           />
         </Field>
-        <Toggle
-          label="Transcribe my microphone"
-          hint="Off transcribes the other side of the call only."
-          value={config.captureMic}
-          onChange={(v) => save({ captureMic: v })}
-        />
+        {canListen && (
+          <Toggle
+            label="Transcribe my microphone"
+            hint="Off transcribes the other side of the call only."
+            value={config.captureMic}
+            onChange={(v) => save({ captureMic: v })}
+          />
+        )}
       </Section>
 
+      {canListen && (
       <Section title="Transcription">
         <div className="flex gap-2">
           {(["local", "gemini"] as const).map((t) => (
@@ -1009,6 +1015,7 @@ function Settings() {
           accurate than leaving it to detect.
         </p>
       </Section>
+      )}
 
       <Section title="AI provider">
         <div className="flex gap-2">
@@ -1114,6 +1121,7 @@ function Settings() {
         </button>
       </Section>
 
+      {canListen && (
       <Section title="Audio sources">
         <Field label="Call audio source" hint="PulseAudio/PipeWire source name. The default follows your current output device.">
           <Text value={config.systemAudioSource} onCommit={(v) => save({ systemAudioSource: v })} />
@@ -1122,6 +1130,7 @@ function Settings() {
           <Text value={config.micSource} onCommit={(v) => save({ micSource: v })} />
         </Field>
       </Section>
+      )}
 
       <div className="mt-8 flex justify-end">
         <button

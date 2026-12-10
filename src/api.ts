@@ -1,3 +1,9 @@
+/**
+ * Live listening (sessions, transcription) is Linux-only; elsewhere Cluely
+ * answers questions about the screen and its controls for sessions are hidden.
+ */
+export const canListen = navigator.userAgent.includes("Linux")
+
 export interface ModeFile {
   name: string
   text: string
