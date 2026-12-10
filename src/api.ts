@@ -1,6 +1,6 @@
 /**
- * Live listening (sessions, transcription) is Linux-only; elsewhere Cluely
- * answers questions about the screen and its controls for sessions are hidden.
+ * Live listening is Linux-only. Elsewhere a session watches and answers the
+ * screen, and the audio controls and settings are hidden.
  */
 export const canListen = navigator.userAgent.includes("Linux")
 

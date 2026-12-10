@@ -14,7 +14,7 @@ import {
   X
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import { Config, errorText, invoke, Mode, ModeFile, on, SessionState } from "./api"
+import { canListen, Config, errorText, invoke, Mode, ModeFile, on, SessionState } from "./api"
 import { ACCEPTED_FILES, readable } from "./files"
 
 type Slot = "cv" | "job" | "notes"
@@ -366,7 +366,9 @@ export default function Prepare() {
                   : "Job description loaded. Add your CV so answers use your real experience."}
           </div>
           <div className="text-[12px] text-white/45">
-            Starting begins listening and watching your screen, and answers appear on their own.
+            {canListen
+              ? "Starting begins listening and watching your screen, and answers appear on their own."
+              : "Starting watches your screen, and answers to questions on it appear on their own."}
           </div>
           {config.mirrorEnabled && (
             <label className="mt-2 flex cursor-pointer items-center gap-2 text-[12.5px] text-white/75">

@@ -1491,13 +1491,17 @@ function reportSessionError(message: string) {
   send("session:error", message)
 }
 
+/** Live listening uses PulseAudio/PipeWire, so it exists on Linux only. */
+const canListen = process.platform === "linux"
+
 function startSession(resumeId?: string) {
   if (live) return
   const cfg = getConfig()
-  if (process.platform !== "linux") {
-    throw new Error("Live listening is only implemented for Linux (PulseAudio/PipeWire).")
-  }
-  if (cfg.transcriber === "local") {
+  // Listening needs PulseAudio/PipeWire, so elsewhere (Windows) a session
+  // watches and answers the screen only.
+  if (!canListen) {
+    if (!isConfigured(cfg)) throw new Error("Add an API key in Settings before starting.")
+  } else if (cfg.transcriber === "local") {
     if (!whisperInstalled()) {
       throw new Error("Local transcription isn't set up. Run `npm run setup:whisper`, or switch transcription to Gemini in Settings.")
     }
@@ -1583,7 +1587,7 @@ function startSession(resumeId?: string) {
     chat = resumed.chat.map((m) => ({ ...m }))
     send("chat:reset")
   }
-  setAudio(true)
+  if (canListen) setAudio(true)
   syncVigilance()
   // Once whatever is on screen at the start has had a moment to be the interview.
   setTimeout(() => void identifyInterview(), 4000)
@@ -1614,7 +1618,7 @@ function isEcho(from: number, to: number): boolean {
 /** Pauses or resumes listening without ending the session. */
 function setAudio(on: boolean) {
   const l = live
-  if (!l || on === !!l.capture) return
+  if (!l || on === !!l.capture || (on && !canListen)) return
   if (on) {
     const cfg = getConfig()
     l.capture = new AudioCapture(

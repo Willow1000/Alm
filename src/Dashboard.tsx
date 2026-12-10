@@ -117,18 +117,16 @@ export default function Dashboard() {
       <aside className="flex w-[270px] shrink-0 flex-col border-r border-white/10 bg-white/[0.02]">
         <div className="px-5 pb-3 pt-5 text-[15px] font-semibold tracking-tight">Cluely</div>
         <div className="px-3 pb-3">
-          {canListen && (
-            <button
-              onClick={start}
-              className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 text-[13.5px] font-medium hover:bg-blue-500"
-            >
-              {active ? "End session" : "Start Cluely"}
-            </button>
-          )}
+          <button
+            onClick={start}
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 text-[13.5px] font-medium hover:bg-blue-500"
+          >
+            {active ? "End session" : "Start Cluely"}
+          </button>
           {error && <div className="mt-2 text-[12px] leading-4 text-red-300">{error}</div>}
           <button
             onClick={() => setRoute("/dashboard/prepare")}
-            className={`${canListen ? "mt-2 " : ""}flex h-9 w-full items-center justify-center gap-2 rounded-lg border text-[13.5px] ${
+            className={`mt-2 flex h-9 w-full items-center justify-center gap-2 rounded-lg border text-[13.5px] ${
               page === "prepare" ? "border-white/40 bg-white/10" : "border-white/15 hover:bg-white/5"
             }`}
           >

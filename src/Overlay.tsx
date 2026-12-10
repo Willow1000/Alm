@@ -410,7 +410,7 @@ export default function Overlay() {
           </span>
         )}
 
-        {session.active && (
+        {session.active && canListen && (
           <button
             onClick={() => guard(() => invoke("session:audio", !session.audio))}
             className={`flex h-8 items-center gap-1.5 rounded-full px-2.5 ${
@@ -444,7 +444,6 @@ export default function Overlay() {
           </button>
         )}
 
-        {canListen && (
         <button
           onClick={() => guard(() => invoke(session.active ? "session:stop" : "session:start"))}
           className="flex h-8 items-center gap-2 rounded-full bg-blue-600 px-3.5 font-medium hover:bg-blue-500"
@@ -459,7 +458,6 @@ export default function Overlay() {
             "Start Cluely"
           )}
         </button>
-        )}
 
         <button
           onClick={() => guard(() => invoke("overlay:eye"))}
