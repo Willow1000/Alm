@@ -109,7 +109,11 @@ async function geminiPostOneKey(
   body: unknown,
   signal?: AbortSignal,
   skip: string[] = [],
-  quick = false
+  quick = false,
+  // With several keys: a model at its limit on this key is reported here, not
+  // benched (it is still fine on the other keys), and when another key can
+  // still serve it the request is handed over instead of dropping to a lesser model.
+  keyed?: { spent: (m: string, err: QuotaError) => void; elsewhere: (m: string) => boolean }
 ): Promise<Attempt> {
   const all = [...new Set([model, ...FALLBACK_MODELS])].filter((m) => !skip.includes(m))
   const rested = all.filter((m) => (benched.get(m) || 0) < Date.now())
@@ -118,6 +122,8 @@ async function geminiPostOneKey(
   let problem: Error = new Error("Gemini: no model available.")
   // A quota error explains the failure better than a later timeout does.
   let quota: Error | null = null
+  // Models found at their limit on this key: not asked again in a later round.
+  const outOfQuota = new Set<string>()
 
   type Outcome = { m: string; cancel: AbortController; res?: Response; err?: any; timedOut: boolean }
   const launch = (m: string, patience: number): { cancel: AbortController; done: Promise<Outcome> } => {
@@ -147,7 +153,7 @@ async function geminiPostOneKey(
   // `quick`: another provider is standing by, so one impatient pass is enough.
   const rounds = quick ? 1 : FIRST_BYTE_MS.length
   for (let round = !quick && slowUntil > Date.now() ? 1 : 0; round < rounds; round++) {
-    const queue = [...models]
+    const queue = models.filter((m) => !outOfQuota.has(m))
     const running = new Map<string, { cancel: AbortController; done: Promise<Outcome> }>()
     // A dropped connection is retried once on the same model straight away.
     const retried = new Set<string>()
@@ -183,6 +189,17 @@ async function geminiPostOneKey(
         if (!BUSY.has(res.status)) {
           for (const other of running.values()) other.cancel.abort()
           throw problem
+        }
+        if (res.status === 429 && keyed && problem instanceof QuotaError) {
+          quota = problem
+          outOfQuota.add(m)
+          keyed.spent(m, problem)
+          if (keyed.elsewhere(m)) {
+            for (const other of running.values()) other.cancel.abort()
+            throw problem
+          }
+          next()
+          continue
         }
         if (res.status === 429) quota = problem
         bench(m)
@@ -254,7 +271,11 @@ const partsText = (chunk: any): string =>
 // disabled, billing), is passed over and the next one is used, until it is
 // due back.
 
+// A key refused outright (invalid, disabled, billing), and until when.
 const keySpentUntil = new Map<string, number>()
+// A model at its limit on one key ("key|model"), and until when. Limits are
+// per model and per Google project, so the same model on another key is fine.
+const modelSpentUntil = new Map<string, number>()
 // How long a key that was refused outright is passed over.
 const KEY_REFUSED_MS = 10 * 60000
 // What Google says about a key that will not work, as opposed to a bad request.
@@ -271,6 +292,12 @@ export function onKeySwitch(report: (from: number, to: number, why: string) => v
   keySwitched = report
 }
 
+/**
+ * With several keys, a request moves to the next key the moment one is out,
+ * keeping the same model: every key's allowance for the chosen model is used
+ * before any key drops to a lesser one. The user sees no error and no pause,
+ * only an answer: a refusal comes back in a fraction of a second.
+ */
 async function geminiPost(
   cfg: Config,
   model: string,
@@ -282,32 +309,61 @@ async function geminiPost(
 ): Promise<Attempt> {
   const keys = geminiKeys(cfg)
   if (keys.length <= 1) return geminiPostOneKey(cfg, model, method, body, signal, skip, quick)
-  const now = Date.now()
-  const ready = keys.filter((k) => (keySpentUntil.get(k) || 0) <= now)
-  // All out: try whichever is back soonest rather than fail without asking.
-  const order = ready.length
-    ? ready
-    : [...keys].sort((a, b) => (keySpentUntil.get(a) || 0) - (keySpentUntil.get(b) || 0)).slice(0, 1)
-  let last: unknown
-  for (let i = 0; i < order.length; i++) {
-    const key = order[i]
+  const models = [...new Set([model, ...FALLBACK_MODELS])].filter((m) => !skip.includes(m))
+  const pair = (k: string, m: string) => `${k}|${m}`
+  const usable = (k: string, m: string) =>
+    (keySpentUntil.get(k) || 0) <= Date.now() && (modelSpentUntil.get(pair(k, m)) || 0) <= Date.now()
+  let last: unknown = null
+  let previous: string | null = null
+  // Each pass rules out at least one key or one key's model, so this ends.
+  for (let pass = 0; pass <= keys.length * models.length; pass++) {
+    // The key that can serve the most preferred model, earliest in the list.
+    let pick: string | undefined
+    for (const m of models) {
+      pick = keys.find((k) => usable(k, m))
+      if (pick) break
+    }
+    if (!pick) break
+    const key = pick
+    if (previous && previous !== key) {
+      keySwitched?.(keys.indexOf(previous) + 1, keys.indexOf(key) + 1, (last as any)?.message || "")
+    }
+    previous = key
     try {
-      return await geminiPostOneKey({ ...cfg, geminiApiKey: key }, model, method, body, signal, skip, quick)
+      return await geminiPostOneKey(
+        { ...cfg, geminiApiKey: key },
+        model,
+        method,
+        body,
+        signal,
+        [...skip, ...models.filter((m) => !usable(key, m))],
+        quick,
+        {
+          spent: (m, err) => modelSpentUntil.set(pair(key, m), Date.now() + (err.retryMs || SPENT_MS)),
+          elsewhere: (m) => keys.some((k) => k !== key && usable(k, m))
+        }
+      )
     } catch (err: any) {
       if (signal?.aborted) throw err
-      const quota = err instanceof QuotaError
-      const refused = !quota && KEY_REFUSED.test(err?.message || "")
-      if (!quota && !refused) throw err
-      keySpentUntil.set(key, Date.now() + (quota ? err.retryMs || SPENT_MS : KEY_REFUSED_MS))
-      // A model benched for this key's limit is not busy for the next key.
-      if (quota) benched.clear()
       last = err
-      if (i + 1 < order.length) {
-        keySwitched?.(keys.indexOf(key) + 1, keys.indexOf(order[i + 1]) + 1, err?.message || String(err))
+      if (err instanceof QuotaError) continue // recorded per model as it came in
+      if (KEY_REFUSED.test(err?.message || "")) {
+        keySpentUntil.set(key, Date.now() + KEY_REFUSED_MS)
+        continue
       }
+      // Busy, slow or unreachable: not about the key, so another key will not help.
+      throw err
     }
   }
-  throw last
+  // Every key is out for every model: say when the first one is back.
+  const backAt = Math.min(
+    ...keys.flatMap((k) =>
+      models.map((m) => Math.max(keySpentUntil.get(k) || 0, modelSpentUntil.get(pair(k, m)) || 0))
+    )
+  )
+  const quota = new QuotaError((last as any)?.message || "Gemini: every key is at its limit.")
+  quota.retryMs = Math.max(1000, backAt - Date.now())
+  throw last instanceof QuotaError || !last ? quota : last
 }
 
 async function streamGemini(
@@ -639,6 +695,7 @@ function markSpent(p: Cloud, err: QuotaError) {
 export function resetAllowance(): void {
   for (const p of Object.keys(spentUntil) as Cloud[]) spentUntil[p] = 0
   keySpentUntil.clear()
+  modelSpentUntil.clear()
   benched.clear()
 }
 
