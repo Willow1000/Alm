@@ -871,12 +871,15 @@ function Settings() {
             {config.mirrorEnabled && <MirrorPanel />}
           </>
         ) : (
-          <Toggle
-            label="Make invisible"
-            hint="Keeps Cluely out of screen shares and recordings."
-            value={config.invisible}
-            onChange={(v) => save({ invisible: v })}
-          />
+          <>
+            <Toggle
+              label="Make invisible"
+              hint="Keeps Cluely out of screen shares and recordings."
+              value={config.invisible}
+              onChange={(v) => save({ invisible: v })}
+            />
+            <InvisibilityTest />
+          </>
         )}
       </Section>
 
@@ -1230,6 +1233,49 @@ function Text({
       onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
       className="h-9 w-full rounded-lg border border-white/10 bg-white/5 px-3 text-[13.5px] outline-none placeholder:text-white/30 focus:border-white/30"
     />
+  )
+}
+
+/**
+ * Captures the screen the way a meeting app would, with the overlay shown and
+ * hidden, and says whether it showed up.
+ */
+function InvisibilityTest() {
+  const [state, setState] = useState<{ testing: boolean; result?: { hidden: boolean; detail: string } }>({
+    testing: false
+  })
+  const run = async () => {
+    setState({ testing: true })
+    try {
+      const result = await invoke<{ hidden: boolean; detail: string }>("overlay:checkhidden")
+      setState({ testing: false, result })
+    } catch (err: any) {
+      setState({ testing: false, result: { hidden: false, detail: err?.message || String(err) } })
+    }
+  }
+  return (
+    <div className="flex items-start gap-4">
+      <div className="flex-1">
+        <div className="text-[13.5px] text-white/90">Test invisibility</div>
+        <div className="mt-0.5 text-[12px] leading-relaxed text-white/45">
+          Takes a capture of your screen the way Zoom, Teams or Meet would and checks that the overlay isn't in it.
+          The overlay blinks once while it tests.
+        </div>
+        {state.result && (
+          <div className={`mt-2 text-[12.5px] ${state.result.hidden ? "text-emerald-300" : "text-red-300"}`}>
+            {state.result.hidden ? "✓ " : "✗ "}
+            {state.result.detail}
+          </div>
+        )}
+      </div>
+      <button
+        onClick={run}
+        disabled={state.testing}
+        className="h-8 shrink-0 rounded-lg bg-white/10 px-3 text-[12.5px] text-white hover:bg-white/15 disabled:opacity-50"
+      >
+        {state.testing ? "Testing…" : "Test"}
+      </button>
+    </div>
   )
 }
 

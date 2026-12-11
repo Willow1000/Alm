@@ -1,5 +1,6 @@
 import { net } from "electron"
 import { Config } from "./config"
+import { INTERVIEW_PLAYBOOK, SPOKEN_STYLE } from "./prompts"
 
 // Requests go through Chromium's network stack rather than Node's fetch. Node
 // drops an idle connection after 4 s, so nearly every answer paid for a new
@@ -363,7 +364,16 @@ type Compatible = "groq" | "openrouter"
 
 const COMPATIBLE: Record<
   Compatible,
-  { name: string; base: () => string; key: (c: Config) => string; model: (c: Config) => string; extra: object; earlier: boolean }
+  {
+    name: string
+    base: () => string
+    key: (c: Config) => string
+    model: (c: Config) => string
+    extra: object
+    earlier: boolean
+    /** Most input tokens one request may use, when the provider caps them per minute. */
+    budget?: number
+  }
 > = {
   groq: {
     name: "Groq",
@@ -373,7 +383,11 @@ const COMPATIBLE: Record<
     extra: { max_completion_tokens: GROQ_ANSWER_TOKENS },
     // Earlier screens are left out: with them a request outgrew the free
     // tier's whole per-minute allowance and was refused outright.
-    earlier: false
+    earlier: false,
+    // The free tier allows 6,000-7,000 input tokens a minute, and a request
+    // bigger than that is refused outright ("Request too large"), however
+    // long it waits. A screen read is kept to about 6,000, with room to spare.
+    budget: 6000
   },
   openrouter: {
     name: "OpenRouter",
@@ -385,6 +399,71 @@ const COMPATIBLE: Record<
   }
 }
 
+// Rough token counts, on the high side so a request stays under a hard cap.
+// Measured against Groq's own count: about 4.4 characters a token.
+const CHARS_PER_TOKEN = 4
+const textTokens = (text: string) => Math.ceil(text.length / CHARS_PER_TOKEN)
+// Groq counts an image as about 2,000 tokens whatever its size, so shrinking
+// the screenshot saves nothing and only makes it harder to read.
+const IMAGE_TOKENS = 2000
+// Even a small budget keeps the latest few messages: a follow-up needs them.
+const MIN_HISTORY = 2
+
+/**
+ * Parts of the instructions that can go when a request has to be small, least
+ * needed first: the interview playbook, then the speaking style, then notes
+ * learned from earlier sessions. The core rules and the user's own material
+ * (CV, job description) always stay.
+ */
+const OPTIONAL_PARTS: { name: string; cut: (system: string) => string }[] = [
+  { name: "interview playbook", cut: (s) => s.replace(INTERVIEW_PLAYBOOK, "") },
+  { name: "speaking style", cut: (s) => s.replace(SPOKEN_STYLE, "") },
+  { name: "learned platform notes", cut: (s) => s.replace(/\n\nWhat earlier sessions on [\s\S]*?now always comes first\./, "") }
+]
+
+/**
+ * Cuts a request down to `budget` input tokens: first the optional parts of
+ * the instructions, then the oldest messages. The screen and the latest
+ * question are what matter most, so they are always sent whole.
+ */
+function fitBudget(
+  system: string,
+  turns: ChatTurn[],
+  budget: number
+): { system: string; turns: ChatTurn[]; note: string } {
+  const last = turns[turns.length - 1]
+  let history = turns.slice(0, -1)
+  const cost = () =>
+    textTokens(system) +
+    turns.slice(-1).concat(history).reduce((n, t) => n + textTokens(t.text) + 4, 0) +
+    (last?.imageJpegBase64 ? IMAGE_TOKENS : 0)
+  const before = cost()
+  const dropped: string[] = []
+  for (const part of OPTIONAL_PARTS) {
+    if (cost() <= budget) break
+    const cut = part.cut(system)
+    if (cut !== system) {
+      system = cut
+      dropped.push(part.name)
+    }
+  }
+  const startCount = history.length
+  while (history.length > MIN_HISTORY && cost() > budget) history = history.slice(1)
+  // The conversation has to open with the user's side.
+  while (history.length && history[0].role !== "user") history = history.slice(1)
+  if (history.length < startCount) dropped.push(`${startCount - history.length} older message(s)`)
+  const note = dropped.length
+    ? `~${before} -> ~${cost()} input tokens (budget ${budget}), left out: ${dropped.join(", ")}`
+    : ""
+  return { system, turns: [...history, last], note }
+}
+
+/** Lets the app note how a request was cut down to fit. */
+let fitted: ((provider: string, note: string) => void) | null = null
+export function onFitted(report: (provider: string, note: string) => void): void {
+  fitted = report
+}
+
 async function streamCompatible(
   which: Compatible,
   cfg: Config,
@@ -393,9 +472,15 @@ async function streamCompatible(
   onDelta: (delta: string) => void,
   signal?: AbortSignal
 ): Promise<string> {
-  const { name, base, key, model, extra, earlier } = COMPATIBLE[which]
+  const { name, base, key, model, extra, earlier, budget } = COMPATIBLE[which]
   if (!key(cfg)) throw new Error(`No ${name} API key set. Add one in Settings.`)
   if (turns.some((t) => t.attachment)) throw new Error(`${name} can't read this kind of file.`)
+  if (budget && turns.length) {
+    const fit = fitBudget(system, turns, budget)
+    system = fit.system
+    turns = fit.turns
+    if (fit.note) fitted?.(name, fit.note)
+  }
   const body = JSON.stringify({
     model: model(cfg),
     stream: true,

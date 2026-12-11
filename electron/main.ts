@@ -30,6 +30,7 @@ import {
 import {
   ChatTurn,
   allowanceWaitMs,
+  onFitted,
   resetAllowance,
   onFailover,
   onUsage,
@@ -131,6 +132,7 @@ function log(message: string) {
     // Diagnostics must never get in the way.
   }
 }
+onFitted((provider, note) => log(`${provider}: request fitted to its limit, ${note}`))
 onFailover((provider, why) => log(`${provider} failed (${why.slice(0, 300)}), trying the other provider`))
 onUsage((model, prompt, cached) =>
   log(`${model}: ${prompt} prompt tokens${cached ? `, ${cached} from cache` : ""}`)
@@ -333,7 +335,7 @@ let ownMoveAt = 0
 
 /** Whether a capture of the screen would have the overlay in it. */
 const overlayInCapture = () =>
-  !!overlay && overlay.isVisible() && (process.platform === "linux" || !getConfig().invisible)
+  !!overlay && overlay.isVisible() && (process.platform === "linux" || !getConfig().invisible || captureLeaks)
 
 let aside: Promise<unknown> = Promise.resolve()
 
@@ -630,6 +632,123 @@ async function insertAnswer(text: string): Promise<void> {
   ).finally(() => {
     inserting = false
   })
+}
+
+// ---------------------------------------------------------------------------
+// Checking that invisibility works
+//
+// Hiding from capture depends on the OS (Windows 10 2004 or later, macOS), so
+// rather than trust it, the app captures the screen the way a meeting app
+// does, once with the overlay hidden and once with it shown, and compares the
+// spot where the overlay sits. If it shows up, the user is told, and the app's
+// own screen reads step the overlay aside as they do where hiding is not possible.
+
+// Set when a check found the overlay in a capture despite protection.
+let captureLeaks = false
+// A pixel this much brighter or darker (0-765 scale) counts as changed...
+const LEAK_PIXEL = 60
+// ...and this share of the overlay's window changing, beyond what changes
+// anyway with the overlay away, means it was captured. Most of the window is
+// transparent around the bar, so a visible overlay changes only 10-15% of it.
+const LEAK_SHARE = 0.03
+
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms))
+
+interface InvisibilityCheck {
+  hidden: boolean
+  /** Share of the overlay's area that differed with it shown, 0 to 1. */
+  changed: number
+  detail: string
+}
+
+async function checkInvisibility(): Promise<InvisibilityCheck> {
+  if (!overlay) throw new Error("Cluely's overlay isn't open.")
+  if (process.platform === "linux") {
+    return { hidden: false, changed: 1, detail: "Linux has no way to hide a window from screen sharing. Use the phone mirror." }
+  }
+  if (!getConfig().invisible) {
+    return { hidden: false, changed: 1, detail: "Make invisible is off, so Cluely shows in screen shares." }
+  }
+  applyInvisibility()
+  const wasVisible = overlay.isVisible()
+  const bounds = overlay.getBounds()
+  const display = screen.getDisplayMatching(bounds)
+  const grab = async () => {
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: display.size.width, height: display.size.height }
+    })
+    const source = sources.find((s) => s.display_id === String(display.id)) || sources[0]
+    if (!source || source.thumbnail.isEmpty()) throw new Error("Couldn't capture the screen to check.")
+    const shot = source.thumbnail
+    const sx = shot.getSize().width / display.size.width
+    const sy = shot.getSize().height / display.size.height
+    const rect = {
+      x: Math.max(0, Math.round((bounds.x - display.bounds.x) * sx)),
+      y: Math.max(0, Math.round((bounds.y - display.bounds.y) * sy)),
+      width: Math.max(1, Math.round(bounds.width * sx)),
+      height: Math.max(1, Math.round(bounds.height * sy))
+    }
+    rect.width = Math.min(rect.width, shot.getSize().width - rect.x)
+    rect.height = Math.min(rect.height, shot.getSize().height - rect.y)
+    return shot.crop(rect).toBitmap()
+  }
+  let without: Buffer
+  let again: Buffer
+  let withIt: Buffer
+  ownMoveAt = Date.now()
+  try {
+    overlay.hide()
+    await pause(350)
+    without = await grab()
+    // A second look with the overlay away measures what moves by itself (a video, a clock).
+    await pause(250)
+    again = await grab()
+    overlay.showInactive()
+    overlay.setAlwaysOnTop(true, "screen-saver")
+    applyInvisibility()
+    // Long enough for the window to be drawn and composited.
+    await pause(700)
+    withIt = await grab()
+  } finally {
+    if (wasVisible) {
+      if (!overlay.isVisible()) overlay.showInactive()
+    } else {
+      overlay.hide()
+    }
+    syncPresence()
+  }
+  const differ = (a: Buffer, b: Buffer) => {
+    const pixels = Math.min(a.length, b.length) / 4
+    let changed = 0
+    for (let i = 0; i < pixels * 4; i += 4) {
+      if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > LEAK_PIXEL) changed++
+    }
+    return pixels ? changed / pixels : 0
+  }
+  const share = Math.max(0, differ(again, withIt) - differ(without, again))
+  const hidden = share < LEAK_SHARE
+  captureLeaks = !hidden
+  log(`invisibility check: ${hidden ? "hidden" : "VISIBLE"} in capture (${Math.round(share * 100)}% of the overlay's area changed)`)
+  return {
+    hidden,
+    changed: share,
+    detail: hidden
+      ? "Cluely did not show up in a capture of your screen, so screen shares won't see it."
+      : process.platform === "win32"
+        ? "Cluely SHOWED UP in a capture of your screen. Hiding needs Windows 10 version 2004 or later; update Windows, or use the phone mirror. If a video was playing behind the overlay, pause it and test again."
+        : "Cluely SHOWED UP in a capture of your screen. Use the phone mirror, or test again with nothing moving behind the overlay."
+  }
+}
+
+/** Checks invisibility when an interview starts, and warns only if it fails. */
+async function checkInvisibilityQuietly() {
+  try {
+    const result = await checkInvisibility()
+    if (!result.hidden) send("session:error", `Warning: ${result.detail}`)
+  } catch (err: any) {
+    log(`invisibility check FAILED: ${err?.message || err}`)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2274,7 +2393,10 @@ function registerIpc() {
       await applyMirrorConfig()
     }
     if ("shortcuts" in patch) syncPresence()
-    if ("invisible" in patch) applyInvisibility()
+    if ("invisible" in patch) {
+      applyInvisibility()
+      captureLeaks = false
+    }
     // Turned on: read the screen afresh rather than wait for it to change.
     if (patch.avoidContent) placeDetector.retry(Date.now(), 0)
     if (("screenSettleMs" in patch || "readLocally" in patch) && watch) watch.detector.settleMs = settleMs()
@@ -2370,7 +2492,10 @@ function registerIpc() {
     if (process.platform !== "linux" && getConfig().invisible) dashboard?.hide()
     else dashboard?.minimize()
     if (invisible && mirror.running) hideOverlay()
-    else showOverlay()
+    else {
+      showOverlay()
+      if (process.platform !== "linux" && getConfig().invisible) setTimeout(() => void checkInvisibilityQuietly(), 800)
+    }
   })
   ipcMain.handle("session:audio", (_e, on: boolean) => setAudio(!!on))
   ipcMain.handle("session:stop", () => stopSession())
@@ -2432,12 +2557,14 @@ function registerIpc() {
     return insertAnswer(text)
   })
   ipcMain.handle("overlay:hide", () => hideOverlay())
+  ipcMain.handle("overlay:checkhidden", () => checkInvisibility())
   // The eye on the nav bar. Where the OS can hide windows from capture it
   // toggles that; on Linux it drops to the phone, or explains how to set it up.
   ipcMain.handle("overlay:eye", () => {
     if (process.platform !== "linux") {
       const cfg = publicConfig(saveConfig({ invisible: !getConfig().invisible }))
       applyInvisibility()
+      captureLeaks = false
       send("config:changed", cfg)
     } else if (mirror.running) {
       hideOverlay()
