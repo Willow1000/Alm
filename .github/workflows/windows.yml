@@ -1,7 +1,7 @@
 name: Windows installer
 
-# Builds Cluely-Setup.exe on Windows and publishes it as the "windows" release,
-# so it can be downloaded and installed without any commands.
+# Builds Cluely-Setup.exe and Cluely-Windows.zip on Windows and publishes both
+# as the "windows" release, so either can be downloaded without any commands.
 on:
   push:
     branches: [main]
@@ -21,10 +21,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run dist:win
+      - name: Zip the app
+        shell: pwsh
+        # The unpacked app, for running without installing: unzip and open Cluely.exe.
+        run: Compress-Archive -Path release/win-unpacked/* -DestinationPath release/Cluely-Windows.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: Cluely-Setup
-          path: release/*.exe
+          name: Cluely-Windows
+          path: |
+            release/*.exe
+            release/Cluely-Windows.zip
       - name: Publish the installer
         env:
           GH_TOKEN: ${{ github.token }}
@@ -32,10 +38,10 @@ jobs:
         run: |
           exe=$(ls release/*.exe | head -1)
           cp "$exe" release/Cluely-Setup.exe
-          notes="Windows installer built from ${GITHUB_SHA::7}. Download Cluely-Setup.exe and run it."
+          notes="Windows build from ${GITHUB_SHA::7}. Cluely-Setup.exe installs Cluely; Cluely-Windows.zip runs without installing (unzip it and open Cluely.exe)."
           if gh release view windows >/dev/null 2>&1; then
-            gh release upload windows release/Cluely-Setup.exe --clobber
+            gh release upload windows release/Cluely-Setup.exe release/Cluely-Windows.zip --clobber
             gh release edit windows --notes "$notes"
           else
-            gh release create windows release/Cluely-Setup.exe --title "Cluely for Windows" --notes "$notes" --latest
+            gh release create windows release/Cluely-Setup.exe release/Cluely-Windows.zip --title "Cluely for Windows" --notes "$notes" --latest
           fi
