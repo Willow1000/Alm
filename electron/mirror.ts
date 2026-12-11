@@ -34,6 +34,7 @@ export type MirrorCommand =
   | { kind: "ask"; text?: string; action?: Action; insightId?: string }
   | { kind: "listen" }
   | { kind: "watch" }
+  | { kind: "revive" }
   | { kind: "reset" }
 
 const MAX_MESSAGES = 100
@@ -194,7 +195,7 @@ export class Mirror {
       req.on("end", () => {
         try {
           const command = JSON.parse(body)
-          if (!["ask", "listen", "watch", "reset"].includes(command?.kind)) throw new Error()
+          if (!["ask", "listen", "watch", "revive", "reset"].includes(command?.kind)) throw new Error()
           this.onCommand(command)
           res.writeHead(204).end()
         } catch {

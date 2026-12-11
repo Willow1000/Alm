@@ -30,6 +30,7 @@ import {
 import {
   ChatTurn,
   allowanceWaitMs,
+  resetAllowance,
   onFailover,
   onUsage,
   lastGeminiModel,
@@ -223,6 +224,8 @@ function createOverlay() {
     skipTaskbar: true,
     alwaysOnTop: true,
     show: false,
+    // A tool window on Windows: left out of Alt+Tab and Task View as well as the taskbar.
+    ...(process.platform === "win32" ? { type: "toolbar" } : {}),
     webPreferences: { preload: path.join(__dirname, "preload.js") }
   })
   overlay.setAlwaysOnTop(true, "screen-saver")
@@ -252,7 +255,7 @@ function createOverlay() {
 function applyInvisibility() {
   const invisible = getConfig().invisible
   overlay?.setContentProtection(invisible)
-  dashboard?.setContentProtection(invisible)
+  if (dashboard && !dashboard.isDestroyed()) dashboard.setContentProtection(invisible)
 }
 
 function showOverlay(focus = false) {
@@ -267,6 +270,8 @@ function showOverlay(focus = false) {
     overlay.showInactive()
   }
   overlay.setAlwaysOnTop(true, "screen-saver")
+  // Windows can lose a window's exclusion from capture across hide and show.
+  if (process.platform === "win32") applyInvisibility()
   syncPresence()
 }
 
@@ -475,6 +480,7 @@ function glideOverlay(x: number, y: number, width = OVERLAY_WIDTH) {
 function openDashboard(route: string) {
   if (dashboard && !dashboard.isDestroyed()) {
     dashboard.webContents.send("dashboard:navigate", route)
+    if (dashboard.isMinimized()) dashboard.restore()
     dashboard.show()
     dashboard.focus()
     return
@@ -490,6 +496,7 @@ function openDashboard(route: string) {
     webPreferences: { preload: path.join(__dirname, "preload.js") }
   })
   applyInvisibility()
+  dashboard.on("show", () => applyInvisibility())
   dashboard.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url)
     return { action: "deny" }
@@ -545,7 +552,8 @@ const SHORTCUT_ACTIONS: Record<
   left: { scope: "visible", run: () => moveOverlay(-MOVE_STEP) },
   right: { scope: "visible", run: () => moveOverlay(MOVE_STEP) },
   up: { scope: "visible", run: () => overlay?.webContents.send("shortcut", "scroll-up") },
-  down: { scope: "visible", run: () => overlay?.webContents.send("shortcut", "scroll-down") }
+  down: { scope: "visible", run: () => overlay?.webContents.send("shortcut", "scroll-down") },
+  revive: { scope: "active", run: () => reviveWatch() }
 }
 
 // Accelerators currently claimed, and what each one does.
@@ -1415,11 +1423,38 @@ async function answerScreen(w: Watch) {
       send("watch:error", message)
     }
   } finally {
-    w.busy = false
-    w.abort = null
+    // A revive may have replaced this look with a newer one: leave that be.
+    if (w.abort === abort) {
+      w.busy = false
+      w.abort = null
+    }
     // Something may have been said while the screen was being answered.
     if (live?.vigilDirty) scheduleVigil()
   }
+}
+
+/**
+ * Starts reading the screen again by hand, for when a rate limit has reset
+ * but the watcher has not noticed: it may still be holding off for the time
+ * the provider gave, or have given up after failing too often. Forgets those
+ * waits, turns watching back on, and looks at the screen straight away.
+ */
+function reviveWatch() {
+  resetAllowance()
+  try {
+    if (!watch) setWatching(true)
+  } catch (err: any) {
+    send("watch:error", err?.message || String(err))
+    return
+  }
+  const w = watch!
+  w.failures = 0
+  // A look already under way may be stuck waiting on the old limit: start over.
+  w.abort?.abort()
+  w.busy = false
+  log("screen reading revived by hand")
+  send("watch:revived")
+  void answerScreen(w)
 }
 
 function setWatching(on: boolean) {
@@ -2171,6 +2206,8 @@ const mirror = new Mirror(
       toggleSession()
     } else if (command.kind === "reset") {
       resetChat()
+    } else if (command.kind === "revive") {
+      reviveWatch()
     } else {
       try {
         setWatching(!watch)
@@ -2303,6 +2340,7 @@ function registerIpc() {
 
   ipcMain.handle("vigilance:state", () => vigilant())
   ipcMain.handle("watch:state", () => !!watch)
+  ipcMain.handle("watch:revive", () => reviveWatch())
   ipcMain.handle("watch:set", (_e, on: boolean) => {
     watchByVigilance = false
     setWatching(!!on)
@@ -2329,7 +2367,8 @@ function registerIpc() {
       send("config:changed", publicConfig(saveConfig({ activeModeId: "interview" })))
     }
     if (!live) startSession()
-    dashboard?.minimize()
+    if (process.platform !== "linux" && getConfig().invisible) dashboard?.hide()
+    else dashboard?.minimize()
     if (invisible && mirror.running) hideOverlay()
     else showOverlay()
   })

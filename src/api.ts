@@ -40,6 +40,8 @@ export interface Shortcuts {
   right: string
   up: string
   down: string
+  /** Read the screen again now, clearing any wait on the provider's limit. */
+  revive: string
 }
 
 export interface Config {

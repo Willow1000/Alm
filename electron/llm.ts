@@ -483,6 +483,15 @@ function markSpent(p: Cloud, err: QuotaError) {
   }
 }
 
+/**
+ * Forgets every provider's recorded wait. A limit often clears before the time
+ * the provider gave (or the 10 minutes assumed when it gave none), so this lets
+ * the user say "try again now" instead of waiting it out.
+ */
+export function resetAllowance(): void {
+  for (const p of Object.keys(spentUntil) as Cloud[]) spentUntil[p] = 0
+}
+
 /** The provider that served the most recent request, for diagnostics. */
 export let lastProvider = ""
 

@@ -793,7 +793,8 @@ const SHORTCUT_LABELS: [keyof Shortcuts, string][] = [
   ["left", "Move Cluely left"],
   ["right", "Move Cluely right"],
   ["up", "Scroll the answer up"],
-  ["down", "Scroll the answer down"]
+  ["down", "Scroll the answer down"],
+  ["revive", "Read the screen again now (after a rate limit resets)"]
 ]
 
 function Settings() {

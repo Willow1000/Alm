@@ -65,6 +65,7 @@
     <header>
       <button class="pill" id="listen"></button>
       <button class="pill" id="watch"></button>
+      <button class="pill" id="revive" title="Read the screen again now, e.g. once a rate limit has reset">Read now</button>
       <span id="status">Connecting</span>
     </header>
     <nav>
@@ -221,6 +222,7 @@
 
       $("listen").onclick = function () { command({ kind: "listen" }) }
       $("watch").onclick = function () { command({ kind: "watch" }) }
+      $("revive").onclick = function () { command({ kind: "revive" }) }
       $("reset").onclick = function () { command({ kind: "reset" }) }
       $("tab-chat").onclick = function () { tab = "chat"; this.className = "on"; $("tab-lines").className = ""; renderMain() }
       $("tab-lines").onclick = function () { tab = "lines"; this.className = "on"; $("tab-chat").className = ""; renderMain() }

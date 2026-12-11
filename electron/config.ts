@@ -49,6 +49,8 @@ export interface Shortcuts {
   right: string
   up: string
   down: string
+  /** Read the screen again now, clearing any wait on the provider's limit. */
+  revive: string
 }
 
 export interface Config {
@@ -114,7 +116,8 @@ export const DEFAULT_SHORTCUTS: Shortcuts = {
   left: "CommandOrControl+Left",
   right: "CommandOrControl+Right",
   up: "CommandOrControl+Up",
-  down: "CommandOrControl+Down"
+  down: "CommandOrControl+Down",
+  revive: "CommandOrControl+Shift+R"
 }
 
 const DEFAULT_MODES: Mode[] = [

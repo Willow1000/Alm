@@ -4,6 +4,7 @@ import {
   ClipboardList,
   Ear,
   Radar,
+  RefreshCw,
   Eye,
   EyeOff,
   GripVertical,
@@ -134,6 +135,7 @@ export default function Overlay() {
       on("config:changed", setConfig),
       on("watch:state", setWatching),
       on("vigilance:state", setVigilant),
+      on("watch:revived", () => setNotice({ text: "Reading the screen again now." })),
       on("watch:error", (text: string) => {
         setNotice({ text: `Stopped watching the screen. ${text}` })
         setOpen(true)
@@ -529,6 +531,15 @@ export default function Overlay() {
                 <ScanSearch size={13} />
               )}
               {watching ? "Watching screen" : "Watch screen"}
+            </button>
+
+            <button
+              onClick={() => guard(() => invoke("watch:revive"))}
+              className="flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] text-white/60 hover:bg-white/10 hover:text-white"
+              title="Read the screen again now. Use it when the AI's rate limit has reset but answers have not resumed: it clears the wait, turns watching back on and looks straight away."
+            >
+              <RefreshCw size={13} />
+              Read now
             </button>
 
             {vigilant && (
