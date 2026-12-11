@@ -1047,8 +1047,17 @@ function Settings() {
 
         {config.provider === "gemini" ? (
           <div key="gemini" className="space-y-4">
-            <Field label="Gemini API key" hint="Create one at aistudio.google.com/apikey. Stored on this computer only.">
-              <Text type="password" value={config.geminiApiKey} onCommit={(v) => save({ geminiApiKey: v })} placeholder="AIza…" />
+            <Field label="Gemini API key" hint="Create one at aistudio.google.com/apikey. Stored on this computer only. Pasting several keys here keeps the first and adds the rest as backups.">
+              <Text
+                type="password"
+                value={config.geminiApiKey}
+                onCommit={(v) => {
+                  const [main = "", ...more] = pastedKeys(v)
+                  const backups = [...more, ...(config.geminiBackupKeys || [])].filter((k) => k !== main)
+                  save(more.length ? { geminiApiKey: main, geminiBackupKeys: [...new Set(backups)] } : { geminiApiKey: v })
+                }}
+                placeholder="AIza…"
+              />
             </Field>
             <BackupKeys keys={config.geminiBackupKeys || []} onChange={(keys) => save({ geminiBackupKeys: keys })} />
             <Field label="Everyday model" hint="Fast answers and live insights.">
@@ -1238,6 +1247,16 @@ function Text({
 }
 
 /**
+ * Every Gemini key in pasted text. Keys have a fixed shape, so they are found
+ * even when pasted run together; anything else is split on spaces and commas.
+ */
+function pastedKeys(text: string): string[] {
+  const found = text.match(/AIza[0-9A-Za-z_-]{35}/g)
+  const keys = found?.length ? found : text.split(/[\s,;]+/)
+  return [...new Set(keys.map((k) => k.trim()).filter(Boolean))]
+}
+
+/**
  * Extra Gemini keys, used in order when the main key hits its limit or is
  * refused. Each key from a different Google project has its own allowance.
  */
@@ -1267,10 +1286,24 @@ function BackupKeys({ keys, onChange }: { keys: string[]; onChange: (keys: strin
             </button>
           </div>
         ))}
-        <div className="flex items-center gap-2">
-          <span className="w-14 shrink-0 text-[12px] text-white/45">Key {keys.length + 2}</span>
-          <Text type="password" value="" onCommit={(v) => v && onChange([...keys, v])} placeholder="Paste another key (AIza…)" />
-        </div>
+        <textarea
+          rows={2}
+          spellCheck={false}
+          placeholder="Paste one or more keys (AIza…), one per line or separated by spaces or commas"
+          onBlur={(e) => {
+            const added = pastedKeys(e.target.value).filter((k) => !keys.includes(k))
+            if (added.length) onChange([...keys, ...added])
+            e.target.value = ""
+          }}
+          onPaste={(e) => {
+            // Saved straight away, so a paste is never lost by clicking elsewhere first.
+            const added = pastedKeys(e.clipboardData.getData("text")).filter((k) => !keys.includes(k))
+            if (!added.length) return
+            e.preventDefault()
+            onChange([...keys, ...added])
+          }}
+          className="w-full resize-none rounded-lg border border-white/10 bg-white/5 px-3 py-2 font-mono text-[12.5px] outline-none placeholder:font-sans placeholder:text-white/30 focus:border-white/30"
+        />
       </div>
     </Field>
   )
