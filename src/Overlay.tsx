@@ -12,6 +12,7 @@ import {
   Lightbulb,
   MessageSquareText,
   Paperclip,
+  Power,
   Mic,
   ScanSearch,
   Sparkles,
@@ -447,13 +448,20 @@ export default function Overlay() {
         )}
 
         <button
-          onClick={() => guard(() => invoke(session.active ? "session:stop" : "session:start"))}
-          className="flex h-8 items-center gap-2 rounded-full bg-blue-600 px-3.5 font-medium hover:bg-blue-500"
-          title={session.active ? "End session" : "Start a session"}
+          onClick={() => guard(() => invoke(session.active || watching ? "session:stop" : "session:start"))}
+          className={`flex h-8 items-center gap-2 rounded-full px-3.5 font-medium ${
+            session.active || watching ? "bg-red-600 hover:bg-red-500" : "bg-blue-600 hover:bg-blue-500"
+          }`}
+          title={session.active || watching ? "Stop Cluely: end the session and stop reading the screen" : "Start a session"}
         >
           {session.active ? (
             <>
               <span className="tabular-nums">{clock(now - (session.timerStart || now))}</span>
+              <Square size={10} fill="currentColor" />
+            </>
+          ) : watching ? (
+            <>
+              Stop
               <Square size={10} fill="currentColor" />
             </>
           ) : (
@@ -477,6 +485,14 @@ export default function Overlay() {
           }
         >
           {invisible ? <EyeOff size={15} /> : <Eye size={15} />}
+        </button>
+
+        <button
+          onClick={() => invoke("app:quit")}
+          className="flex h-8 w-8 items-center justify-center rounded-full text-white/60 hover:bg-red-500/20 hover:text-red-300"
+          title="Quit Cluely: stop everything and close the app"
+        >
+          <Power size={14} />
         </button>
 
         <button

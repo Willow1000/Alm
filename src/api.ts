@@ -47,6 +47,7 @@ export interface Shortcuts {
 export interface Config {
   provider: "gemini" | "groq" | "openrouter" | "ollama"
   geminiApiKey: string
+  geminiBackupKeys: string[]
   groqApiKey: string
   groqModel: string
   openrouterApiKey: string

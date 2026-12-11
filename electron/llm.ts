@@ -102,7 +102,7 @@ const HEDGE_MS = 2500
  * second model raced against it; busy or silent models are skipped; if every
  * one fails, the list is tried once more.
  */
-async function geminiPost(
+async function geminiPostOneKey(
   cfg: Config,
   model: string,
   method: string,
@@ -248,6 +248,68 @@ const partsText = (chunk: any): string =>
     .map((p: any) => p.text || "")
     .join("")
 
+// --- Several Gemini keys ---
+//
+// Each key is its own allowance. A key that runs out, or is refused (invalid,
+// disabled, billing), is passed over and the next one is used, until it is
+// due back.
+
+const keySpentUntil = new Map<string, number>()
+// How long a key that was refused outright is passed over.
+const KEY_REFUSED_MS = 10 * 60000
+// What Google says about a key that will not work, as opposed to a bad request.
+const KEY_REFUSED = /api key|api_key|permission|denied|unauthori[sz]ed|forbidden|billing|disabled|suspended|consumer/i
+
+/** The Gemini keys in the order they are tried: the main one, then the backups. */
+export function geminiKeys(cfg: Config): string[] {
+  return [...new Set([cfg.geminiApiKey, ...(cfg.geminiBackupKeys || [])].map((k) => k?.trim()).filter(Boolean))]
+}
+
+/** Lets the app note when one Gemini key failed and the next was tried. */
+let keySwitched: ((from: number, to: number, why: string) => void) | null = null
+export function onKeySwitch(report: (from: number, to: number, why: string) => void): void {
+  keySwitched = report
+}
+
+async function geminiPost(
+  cfg: Config,
+  model: string,
+  method: string,
+  body: unknown,
+  signal?: AbortSignal,
+  skip: string[] = [],
+  quick = false
+): Promise<Attempt> {
+  const keys = geminiKeys(cfg)
+  if (keys.length <= 1) return geminiPostOneKey(cfg, model, method, body, signal, skip, quick)
+  const now = Date.now()
+  const ready = keys.filter((k) => (keySpentUntil.get(k) || 0) <= now)
+  // All out: try whichever is back soonest rather than fail without asking.
+  const order = ready.length
+    ? ready
+    : [...keys].sort((a, b) => (keySpentUntil.get(a) || 0) - (keySpentUntil.get(b) || 0)).slice(0, 1)
+  let last: unknown
+  for (let i = 0; i < order.length; i++) {
+    const key = order[i]
+    try {
+      return await geminiPostOneKey({ ...cfg, geminiApiKey: key }, model, method, body, signal, skip, quick)
+    } catch (err: any) {
+      if (signal?.aborted) throw err
+      const quota = err instanceof QuotaError
+      const refused = !quota && KEY_REFUSED.test(err?.message || "")
+      if (!quota && !refused) throw err
+      keySpentUntil.set(key, Date.now() + (quota ? err.retryMs || SPENT_MS : KEY_REFUSED_MS))
+      // A model benched for this key's limit is not busy for the next key.
+      if (quota) benched.clear()
+      last = err
+      if (i + 1 < order.length) {
+        keySwitched?.(keys.indexOf(key) + 1, keys.indexOf(order[i + 1]) + 1, err?.message || String(err))
+      }
+    }
+  }
+  throw last
+}
+
 async function streamGemini(
   cfg: Config,
   system: string,
@@ -257,7 +319,7 @@ async function streamGemini(
   model?: string,
   quick = false
 ): Promise<string> {
-  if (!cfg.geminiApiKey) throw new Error("No Gemini API key set. Add one in Settings.")
+  if (!geminiKeys(cfg).length) throw new Error("No Gemini API key set. Add one in Settings.")
   const tried: string[] = []
   for (;;) {
     const { res, model: used, cancel } = await geminiPost(
@@ -546,8 +608,9 @@ async function streamCompatible(
 }
 
 // How long a cloud provider that ran out of allowance is passed over, unless
-// it said when to come back.
-const SPENT_MS = 10 * 60000
+// it said when to come back. Short: most limits are per minute, and a long
+// guess left the screen unread well after the limit had cleared.
+const SPENT_MS = 60000
 // A per-minute limit clears in seconds; with nobody to stand in, waiting this
 // long beats failing.
 const QUOTA_WAIT_MS = 20000
@@ -557,7 +620,7 @@ const LIVE_FIRST_WORDS_MS = 6000
 type Cloud = "gemini" | Compatible
 const spentUntil: Record<Cloud, number> = { gemini: 0, groq: 0, openrouter: 0 }
 const NAMES: Record<Cloud, string> = { gemini: "Gemini", groq: "Groq", openrouter: "OpenRouter" }
-const keyOf = (cfg: Config, p: Cloud) => (p === "gemini" ? cfg.geminiApiKey : COMPATIBLE[p].key(cfg))
+const keyOf = (cfg: Config, p: Cloud) => (p === "gemini" ? geminiKeys(cfg)[0] || "" : COMPATIBLE[p].key(cfg))
 
 /** Records that a provider ran out of allowance, and says so once per spell. */
 function markSpent(p: Cloud, err: QuotaError) {
@@ -575,6 +638,8 @@ function markSpent(p: Cloud, err: QuotaError) {
  */
 export function resetAllowance(): void {
   for (const p of Object.keys(spentUntil) as Cloud[]) spentUntil[p] = 0
+  keySpentUntil.clear()
+  benched.clear()
 }
 
 /** The provider that served the most recent request, for diagnostics. */

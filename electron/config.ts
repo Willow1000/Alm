@@ -56,6 +56,8 @@ export interface Shortcuts {
 export interface Config {
   provider: "gemini" | "groq" | "openrouter" | "ollama"
   geminiApiKey: string
+  /** More Gemini keys, tried in order when the one before fails or runs out. */
+  geminiBackupKeys: string[]
   groqApiKey: string
   /** Has to be one that reads images, for the screen. */
   groqModel: string
@@ -88,6 +90,8 @@ export interface Config {
    * provider about it when it shows question text that has not been sent before.
    */
   readLocally: boolean
+  /** Which one-time setting upgrades have been applied to a saved config. */
+  settingsVersion: number
   includeScreen: boolean
   /** How long the screen must be still before the watcher reads it. */
   screenSettleMs: number
@@ -172,6 +176,7 @@ function defaults(): Config {
   return {
     provider: env.USE_OLLAMA === "true" ? "ollama" : "gemini",
     geminiApiKey: env.GEMINI_API_KEY || "",
+    geminiBackupKeys: [],
     groqApiKey: env.GROQ_API_KEY || "",
     groqModel: env.GROQ_MODEL || "qwen/qwen3.8-27b",
     openrouterApiKey: env.OPENROUTER_API_KEY || "",
@@ -197,7 +202,8 @@ function defaults(): Config {
     invisible: true,
     avoidContent: true,
     learn: true,
-    readLocally: false,
+    readLocally: true,
+    settingsVersion: SETTINGS_VERSION,
     includeScreen: true,
     screenSettleMs: 2500,
     captureMic: true,
@@ -214,8 +220,23 @@ function defaults(): Config {
 }
 
 /** Carries settings saved by earlier versions over to the current shape. */
+// Raised when a new default should also reach configs saved before it.
+const SETTINGS_VERSION = 2
+
 function migrate(saved: any, base: Config): Partial<Config> {
   const out = { ...saved }
+  if (!(saved.settingsVersion >= 2)) {
+    // Reading the screen here first saves most requests, and hiding from
+    // screen shares is the point of the app: both on for everyone, once.
+    out.readLocally = true
+    out.invisible = true
+  }
+  out.settingsVersion = SETTINGS_VERSION
+  out.geminiBackupKeys = Array.isArray(saved.geminiBackupKeys)
+    ? saved.geminiBackupKeys.filter((k: unknown) => typeof k === "string" && k.trim()).map((k: string) => k.trim())
+    : []
+  // Only backup keys given: the first one stands in as the main key.
+  if (!saved.geminiApiKey && out.geminiBackupKeys.length) out.geminiApiKey = out.geminiBackupKeys.shift()
   if (typeof saved.language === "string") {
     out.outputLanguage ??= saved.language
     out.audioLanguage ??= saved.language
@@ -267,6 +288,13 @@ export function saveConfig(patch: Partial<Config>): Config {
     }
     patch = { ...patch, shortcuts: clean }
   }
+  if (patch.geminiBackupKeys) {
+    const keys = Array.isArray(patch.geminiBackupKeys) ? patch.geminiBackupKeys : []
+    patch = {
+      ...patch,
+      geminiBackupKeys: [...new Set(keys.filter((k) => typeof k === "string" && k.trim()).map((k) => k.trim()))]
+    }
+  }
   cached = { ...current, ...patch }
   fs.mkdirSync(path.dirname(file()), { recursive: true })
   // Holds the API key, so keep it readable by the owner only.
@@ -276,7 +304,7 @@ export function saveConfig(patch: Partial<Config>): Config {
 
 export function isConfigured(cfg: Config): boolean {
   if (cfg.provider === "ollama") return !!cfg.ollamaModel
-  return !!(cfg.geminiApiKey || cfg.groqApiKey || cfg.openrouterApiKey)
+  return !!(cfg.geminiApiKey || cfg.geminiBackupKeys.some(Boolean) || cfg.groqApiKey || cfg.openrouterApiKey)
 }
 
 const MODIFIERS = /^(Command|Cmd|Control|Ctrl|CommandOrControl|CmdOrCtrl|Alt|Option|AltGr|Shift|Super|Meta)$/

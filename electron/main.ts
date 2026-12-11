@@ -30,6 +30,7 @@ import {
 import {
   ChatTurn,
   allowanceWaitMs,
+  onKeySwitch,
   onFitted,
   resetAllowance,
   onFailover,
@@ -83,6 +84,7 @@ import {
   NOTES_SYSTEM,
   notesPrompt,
   parseInsights,
+  SPOKEN_STYLE,
   systemPrompt,
   userTurn
 } from "./prompts"
@@ -105,6 +107,7 @@ import {
   DONE_SYSTEM,
   doneCheckPrompt,
   Frame,
+  keyWords,
   parseDone,
   quotedQuestions,
   sameQuestion,
@@ -132,6 +135,7 @@ function log(message: string) {
     // Diagnostics must never get in the way.
   }
 }
+onKeySwitch((from, to, why) => log(`Gemini key ${from} failed (${why.slice(0, 200)}), trying key ${to}`))
 onFitted((provider, note) => log(`${provider}: request fitted to its limit, ${note}`))
 onFailover((provider, why) => log(`${provider} failed (${why.slice(0, 300)}), trying the other provider`))
 onUsage((model, prompt, cached) =>
@@ -918,11 +922,19 @@ interface Watch {
   /** The text of screens already dealt with, as read on this machine. */
   text: ScreenText
   sampling: boolean
+  /** When the current sample started, to spot one that never finishes. */
+  samplingSince: number
   busy: boolean
+  /** When the current look started, to spot one that never finishes. */
+  busySince: number
   abort: AbortController | null
   failures: number
 }
 let watch: Watch | null = null
+// A sample or a look that has not finished after this long is stuck (a
+// capture or the local reader that never answered): reset it rather than let
+// watching go quiet for good.
+const WATCH_STUCK_MS = 120000
 
 // Questions and points already answered unprompted, whether they came from the
 // screen or the call, so the same one is not answered twice.
@@ -1168,6 +1180,33 @@ function scheduleDoneCheck(withScreen: boolean, delayMs: number) {
  * dealt with, and clears those. Kept apart from answering because deciding
  * both at once made the model clear things too eagerly.
  */
+// The text last read off the screen on this machine, for the local done check.
+let lastScreenLines: { lines: string[]; at: number } | null = null
+const SCREEN_LINES_FRESH_MS = 15000
+// Share of a question's key words that must still be read on screen for it to
+// count as still there. Low on purpose: reading errors drop words, and an
+// answer cleared too soon is worse than one left up a little longer.
+const STILL_SHOWN = 0.4
+
+/**
+ * Which screen questions are no longer on screen, judged from text read on
+ * this machine, so the check costs no request. Null when there is no fresh
+ * reading to go by.
+ */
+function goneFromScreen(items: Displayed[]): Set<Displayed> | null {
+  if (!lastScreenLines || Date.now() - lastScreenLines.at > SCREEN_LINES_FRESH_MS) return null
+  const onScreen = keyWords(lastScreenLines.lines.join(" "))
+  if (onScreen.size < 10) return null
+  const gone = new Set<Displayed>()
+  for (const item of items) {
+    const words = [...keyWords(item.question)]
+    if (!words.length) continue
+    const found = words.filter((w) => onScreen.has(w)).length
+    if (found / words.length < STILL_SHOWN) gone.add(item)
+  }
+  return gone
+}
+
 async function checkDone(withScreen: boolean) {
   if (doneBusy) {
     doneAgain = doneAgain || withScreen
@@ -1185,6 +1224,23 @@ async function checkDone(withScreen: boolean) {
     (i) => i.source === (withScreen ? "screen" : "call") && Date.now() - i.at > DONE_MIN_AGE_MS
   )
   if (!items.length) return
+  // Screen questions: with the screen's text read here, a question is done once
+  // it has left the screen, and asking the AI would cost a request per change.
+  const local = withScreen && getConfig().readLocally ? goneFromScreen(items) : null
+  if (local) {
+    log(`answered check (read here, no request): ${local.size} of ${items.length} gone from screen`)
+    for (const item of items) {
+      if (!local.has(item)) {
+        delete item.doneAt
+        delete item.doneFrame
+      } else if (!item.doneAt) {
+        item.doneAt = Date.now()
+        item.doneFrame = await sampleScreen().catch((): null => null)
+      }
+    }
+    scheduleConfirm(DONE_QUIET_MS)
+    return
+  }
   doneBusy = true
   const began = Date.now()
   try {
@@ -1326,8 +1382,23 @@ async function takeSample(): Promise<Frame | null> {
 
 async function watchTick() {
   const w = watch
-  if (!w || w.sampling) return
+  if (!w) return
+  const now = Date.now()
+  if (w.busy && now - w.busySince > WATCH_STUCK_MS) {
+    log(`screen check stuck for ${Math.round((now - w.busySince) / 1000)}s, starting over`)
+    w.abort?.abort()
+    w.abort = null
+    w.busy = false
+    stopReader()
+    w.detector.retry(now, 0)
+  }
+  if (w.sampling && now - w.samplingSince > WATCH_STUCK_MS) {
+    log("screen sample stuck, starting over")
+    w.sampling = false
+  }
+  if (w.sampling) return
   w.sampling = true
+  w.samplingSince = now
   try {
     const frame = await sampleScreen()
     // One unprompted answer at a time: wait out a response to the call too.
@@ -1361,7 +1432,8 @@ const MOVED_WHILE_READING = 0.01
 
 // Screens seen lately, so a question can be answered from a passage that has
 // since been scrolled out of view.
-const EARLIER_SCREENS = 3
+// Each one costs as much as the screen itself, so only the latest is sent.
+const EARLIER_SCREENS = 1
 const EARLIER_SCREENS_MS = 5 * 60000
 // Less different than this from a newer screen, and it adds nothing.
 const SAME_SCREEN_BELOW = 0.02
@@ -1389,11 +1461,18 @@ const EARLIER_NOTE =
   "oldest first, such as a passage I have since scrolled past. The last image is my " +
   "screen now. Questions on screen now may be about material in those earlier images: use it."
 
+// Reading a screen locally takes 1-3 seconds; this long means the reader is stuck.
+const LOCAL_READ_LIMIT_MS = 20000
+
+// When the screen was last taken to say the interview is over, so it is said once.
+let endedNoticeAt = 0
+
 // Whether the local reader last failed, so its failure is logged once.
 let readerDown = false
 
 async function answerScreen(w: Watch) {
   w.busy = true
+  w.busySince = Date.now()
   const abort = (w.abort = new AbortController())
   const id = randomUUID()
   const cfg = getConfig()
@@ -1421,7 +1500,14 @@ async function answerScreen(w: Watch) {
     let asText = false
     if (cfg.readLocally) {
       try {
-        lines = await readScreenText(image)
+        lines = await Promise.race([
+          readScreenText(image),
+          pause(LOCAL_READ_LIMIT_MS).then((): never => {
+            // A reader that hangs would hold up every look after it: start it afresh.
+            stopReader()
+            throw new Error(`no result within ${LOCAL_READ_LIMIT_MS / 1000}s`)
+          })
+        ])
       } catch (err: any) {
         if (!readerDown) log(`reading the screen locally FAILED, sending screens unread: ${err?.message || err}`)
         readerDown = true
@@ -1429,6 +1515,7 @@ async function answerScreen(w: Watch) {
       if (abort.signal.aborted) return
       if (lines) {
         readerDown = false
+        lastScreenLines = { lines, at: Date.now() }
         const now = await sampleScreen().catch((): null => null)
         // A blinking cursor or a ticking clock is not movement; a scroll is.
         if (seen && now && changedFraction(seen, now) > MOVED_WHILE_READING) {
@@ -1456,7 +1543,9 @@ async function answerScreen(w: Watch) {
     lastSeenScreen = seen
     await streamChat(
       cfg,
-      system(cfg),
+      // Nothing is being listened to (always so on Windows), so these answers
+      // are read, not spoken: the speaking style would only cost tokens.
+      live?.capture ? system(cfg) : system(cfg).replace(SPOKEN_STYLE, ""),
       [
         ...chat.slice(-CHAT_HISTORY_MESSAGES).map((m) => ({ role: m.role, text: m.text })),
         {
@@ -1482,8 +1571,15 @@ async function answerScreen(w: Watch) {
     )
     w.failures = 0
     if (saysEnded(raw)) {
-      log(`screen checked in ${Date.now() - began}ms -> the interview is over`)
-      void endInterview("The screen shows the interview is over.")
+      // Said, not acted on: a page between sections can look like the end, and
+      // stopping there would leave the rest unanswered. Watching a still screen
+      // costs nothing, so it carries on until the user presses Stop.
+      log(`screen checked in ${Date.now() - began}ms -> looks like the interview is over, still watching`)
+      if (lines) w.text.note(lines)
+      if (Date.now() - endedNoticeAt > 10 * 60000) {
+        endedNoticeAt = Date.now()
+        send("session:error", "The screen looks like the interview is over. Cluely is still reading the screen: press Stop when you're done.")
+      }
       return
     }
     const shown = isAnswer()
@@ -1588,7 +1684,9 @@ function setWatching(on: boolean) {
       detector: new ChangeDetector(settleMs()),
       text: new ScreenText(),
       sampling: false,
+      samplingSince: 0,
       busy: false,
+      busySince: 0,
       abort: null,
       failures: 0
     }
@@ -1829,16 +1927,22 @@ function setAudio(on: boolean) {
   send("session:state", sessionState())
 }
 
-// With nothing said by the other side, nothing much said by me, nothing typed
-// and no new question answered for this long, the interview is taken to be
-// over and Cluely stops, so it spends no allowance. Screen changes alone do not
-// count: notifications and clocks kept a session going all night.
+// With nothing said by the other side and nothing much said by me for this
+// long, listening is paused, so a call left running spends no allowance.
 const IDLE_END_MS = 20 * 60000
 let lastActivityAt = Date.now()
 
+// Only listening is paused: screen watching costs nothing while the screen is
+// still, and stopping it left people mid-assessment with nothing reading.
 setInterval(() => {
-  if ((live || watch) && Date.now() - lastActivityAt > IDLE_END_MS) {
-    void endInterview(`Nothing was said and no new question came up for ${IDLE_END_MS / 60000} minutes.`)
+  if (live?.capture && Date.now() - lastActivityAt > IDLE_END_MS) {
+    log(`nothing said for ${IDLE_END_MS / 60000} minutes, pausing listening; still watching the screen`)
+    setAudio(false)
+    send("session:state", sessionState())
+    send(
+      "session:error",
+      `Nothing was said for ${IDLE_END_MS / 60000} minutes, so Cluely paused listening to save API requests. It is still reading the screen. Turn audio back on from the bar.`
+    )
   }
 }, 30000)
 
@@ -1860,6 +1964,8 @@ async function stopSession() {
   const { session, capture, queues, timerStart, insightTimer, vigilTimer } = live
   capture?.stop()
   live.capture = null
+  // Stop means stop: no more looks at the screen, whoever turned them on.
+  if (watch) setWatching(false)
   if (insightTimer) clearTimeout(insightTimer)
   if (vigilTimer) clearTimeout(vigilTimer)
   // Let utterances that were mid-flight land before the transcript is closed.
@@ -2498,7 +2604,11 @@ function registerIpc() {
     }
   })
   ipcMain.handle("session:audio", (_e, on: boolean) => setAudio(!!on))
-  ipcMain.handle("session:stop", () => stopSession())
+  ipcMain.handle("session:stop", () => {
+    // Watching can run without a session (Watch screen, Read now); stop that too.
+    if (watch) setWatching(false)
+    return stopSession()
+  })
 
   ipcMain.handle("sessions:list", () => listSessions())
   ipcMain.handle("sessions:get", (_e, id: string) => getSession(id))
@@ -2594,7 +2704,7 @@ function createTray() {
       { label: "Dashboard", click: () => openDashboard("/dashboard") },
       { label: "Settings", click: () => openDashboard("/dashboard/settings") },
       { type: "separator" },
-      { label: "Quit", click: () => app.quit() }
+      { label: "Quit Cluely", click: () => app.quit() }
     ])
   )
 }

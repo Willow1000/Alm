@@ -1050,6 +1050,7 @@ function Settings() {
             <Field label="Gemini API key" hint="Create one at aistudio.google.com/apikey. Stored on this computer only.">
               <Text type="password" value={config.geminiApiKey} onCommit={(v) => save({ geminiApiKey: v })} placeholder="AIza…" />
             </Field>
+            <BackupKeys keys={config.geminiBackupKeys || []} onChange={(keys) => save({ geminiBackupKeys: keys })} />
             <Field label="Everyday model" hint="Fast answers and live insights.">
               <Text value={config.chatModel} onCommit={(v) => save({ chatModel: v })} />
             </Field>
@@ -1233,6 +1234,45 @@ function Text({
       onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
       className="h-9 w-full rounded-lg border border-white/10 bg-white/5 px-3 text-[13.5px] outline-none placeholder:text-white/30 focus:border-white/30"
     />
+  )
+}
+
+/**
+ * Extra Gemini keys, used in order when the main key hits its limit or is
+ * refused. Each key from a different Google project has its own allowance.
+ */
+function BackupKeys({ keys, onChange }: { keys: string[]; onChange: (keys: string[]) => void }) {
+  // Remounts the fields after a change, so each shows what was saved.
+  const version = keys.join("|")
+  return (
+    <Field
+      label="Backup Gemini keys"
+      hint="Used in order when the key above runs out or stops working, so answers keep coming. Keys from different Google projects each have their own limit; keys from the same project share one."
+    >
+      <div key={version} className="space-y-2">
+        {keys.map((key, i) => (
+          <div key={i} className="flex items-center gap-2">
+            <span className="w-14 shrink-0 text-[12px] text-white/45">Key {i + 2}</span>
+            <Text
+              type="password"
+              value={key}
+              onCommit={(v) => onChange(v ? keys.map((k, j) => (j === i ? v : k)) : keys.filter((_, j) => j !== i))}
+            />
+            <button
+              onClick={() => onChange(keys.filter((_, j) => j !== i))}
+              className="h-9 shrink-0 rounded-lg px-2.5 text-[12.5px] text-white/50 hover:bg-white/10 hover:text-white"
+              title="Remove this key"
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+        <div className="flex items-center gap-2">
+          <span className="w-14 shrink-0 text-[12px] text-white/45">Key {keys.length + 2}</span>
+          <Text type="password" value="" onCommit={(v) => v && onChange([...keys, v])} placeholder="Paste another key (AIza…)" />
+        </div>
+      </div>
+    </Field>
   )
 }
 
